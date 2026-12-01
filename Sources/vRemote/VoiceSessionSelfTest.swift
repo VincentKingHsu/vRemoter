@@ -96,8 +96,12 @@ enum VoiceSessionSelfTest {
             )
         }
 
-        func endChromecastPress() {
-            coordinator.remoteAudioStopped(remote: .chromecast, reason: 0x02)
+        func endChromecastPress(decodedAudioFrames: Int = 0) {
+            coordinator.remoteAudioStopped(
+                remote: .chromecast,
+                reason: 0x02,
+                decodedAudioFrames: decodedAudioFrames
+            )
         }
     }
 
@@ -124,9 +128,11 @@ enum VoiceSessionSelfTest {
     static func run() -> Bool {
         let checks = CheckContext()
         testActiveBeforeRelease(checks)
+        testDelayedEmptyChromecastTap(checks)
         testStopBeforeActive(checks)
         testSecondTapCloses(checks)
         testLongPressCloses(checks)
+        testChromecastHoldWithAudioCloses(checks)
         testKeyboardOpenRemoteClose(checks)
         testRemoteOpenKeyboardClose(checks)
         testX6ReasonZeroOpens(checks)
@@ -162,6 +168,26 @@ enum VoiceSessionSelfTest {
         c.expect(h.coordinator.debugSnapshot.phase == "open", "late active completes opening")
     }
 
+    private static func testDelayedEmptyChromecastTap(_ c: CheckContext) {
+        let h = Harness()
+        h.beginChromecastPress()
+        h.doubao.emit(.active)
+        h.advance(1.32)
+        h.endChromecastPress()
+        c.expect(h.triggerTapCount == 1, "delayed empty tap does not toggle recognition off")
+        c.expect(h.openRequests.count == 1, "delayed empty tap requests one persistent stream")
+        c.expect(h.openRequests.first?.0 == .chromecast, "delayed empty tap reopens Chromecast")
+        c.expect(h.coordinator.debugSnapshot.phase == "open", "delayed empty tap keeps recognition open")
+
+        h.coordinator.remoteAudioStarted(remote: .chromecast, reason: 0x00)
+        h.beginChromecastPress()
+        h.advance(1.32)
+        h.endChromecastPress()
+        c.expect(h.triggerTapCount == 2, "second delayed empty tap closes recognition")
+        c.expect(h.openRequests.count == 1, "second delayed empty tap does not reopen the stream")
+        c.expect(h.coordinator.debugSnapshot.phase == "closing", "second delayed empty tap enters closing")
+    }
+
     private static func testSecondTapCloses(_ c: CheckContext) {
         let h = Harness()
         h.beginChromecastPress()
@@ -178,14 +204,27 @@ enum VoiceSessionSelfTest {
     }
 
     private static func testLongPressCloses(_ c: CheckContext) {
+        for duration in [0.70, 1.50] {
+            let h = Harness()
+            h.beginChromecastPress()
+            h.doubao.emit(.active)
+            h.advance(duration)
+            h.endChromecastPress()
+            c.expect(h.triggerTapCount == 2, "\(duration)s hold release sends one close trigger")
+            c.expect(h.openRequests.isEmpty, "\(duration)s hold release never reopens the stream")
+            c.expect(h.coordinator.debugSnapshot.phase == "closing", "\(duration)s hold release enters closing")
+        }
+    }
+
+    private static func testChromecastHoldWithAudioCloses(_ c: CheckContext) {
         let h = Harness()
         h.beginChromecastPress()
         h.doubao.emit(.active)
-        h.advance(0.70)
-        h.endChromecastPress()
-        c.expect(h.triggerTapCount == 2, "long release sends one close trigger")
-        c.expect(h.openRequests.isEmpty, "long release never requests persistent reopen")
-        c.expect(h.coordinator.debugSnapshot.phase == "closing", "long release enters closing")
+        h.advance(1.32)
+        h.endChromecastPress(decodedAudioFrames: 32)
+        c.expect(h.triggerTapCount == 2, "hold with audio closes even inside the delayed tap window")
+        c.expect(h.openRequests.isEmpty, "hold with audio does not request a persistent stream")
+        c.expect(h.coordinator.debugSnapshot.phase == "closing", "hold with audio enters closing")
     }
 
     private static func testKeyboardOpenRemoteClose(_ c: CheckContext) {
@@ -234,7 +273,7 @@ enum VoiceSessionSelfTest {
             h.coordinator.debugSnapshot.streamingRemotes == Set([.x6, .chromecast]),
             "both remote transports are tracked independently"
         )
-        h.coordinator.remoteAudioStopped(remote: .x6, reason: 0x00)
+        h.coordinator.remoteAudioStopped(remote: .x6, reason: 0x00, decodedAudioFrames: 0)
         c.expect(
             h.coordinator.debugSnapshot.streamingRemotes == Set([.chromecast]),
             "one remote STOP does not erase the other"

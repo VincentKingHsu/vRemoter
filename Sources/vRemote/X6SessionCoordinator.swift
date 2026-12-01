@@ -60,6 +60,9 @@ final class X6SessionCoordinator {
     }
 
     private static let remoteHoldThreshold: TimeInterval = 0.55
+    // On some Chromecast Voice Remotes, a quick tap ends with a delayed
+    // ATVV STOP around 1.3 seconds after START and no decoded audio frames.
+    private static let chromecastDelayedTapWindow: ClosedRange<TimeInterval> = 1.25...1.40
     private static let openConfirmationTimeout: TimeInterval = 1.0
     private static let closeVerificationTimeout: TimeInterval = 1.2
     private static let maximumOpenAttempts = 3
@@ -230,7 +233,11 @@ final class X6SessionCoordinator {
         }
     }
 
-    func remoteAudioStopped(remote: VoiceRemoteID, reason: UInt8) {
+    func remoteAudioStopped(
+        remote: VoiceRemoteID,
+        reason: UInt8,
+        decodedAudioFrames: Int
+    ) {
         streamingRemotes.remove(remote)
         if openRequestedRemote == remote {
             openRequestedRemote = nil
@@ -242,16 +249,19 @@ final class X6SessionCoordinator {
            let gesture = physicalVoiceGestures.removeValue(forKey: remote)
         {
             let duration = now().timeIntervalSince(gesture.beganAt)
-            let wasHold = duration >= Self.remoteHoldThreshold
+            let delayedTap = remote == .chromecast && decodedAudioFrames == 0
+                && Self.chromecastDelayedTapWindow.contains(duration)
+            let wasHold = duration >= Self.remoteHoldThreshold && !delayedTap
             print(
                 String(
                     format:
                         "[VOICE-SESSION] physical ATVV UP remote=%@ " +
-                        "duration=%.3fs kind=%@ recognitionWasOpen=%@",
+                        "duration=%.3fs kind=%@ recognitionWasOpen=%@ frames=%ld",
                     remote.rawValue,
                     duration,
                     wasHold ? "HOLD" : "TAP",
-                    gesture.recognitionWasOpen ? "true" : "false"
+                    gesture.recognitionWasOpen ? "true" : "false",
+                    decodedAudioFrames
                 )
             )
 

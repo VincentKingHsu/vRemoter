@@ -192,8 +192,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reason: reason
             )
         }
-        x6BLE.onAudioStopped = { [weak self] reason in
-            self?.x6Session.remoteAudioStopped(remote: .x6, reason: reason)
+        x6BLE.onAudioStopped = { [weak self] reason, decodedAudioFrames in
+            self?.x6Session.remoteAudioStopped(
+                remote: .x6,
+                reason: reason,
+                decodedAudioFrames: decodedAudioFrames
+            )
         }
         x6BLE.onMicrophoneOpenFailed = { [weak self] code in
             self?.x6Session.remoteMicrophoneOpenFailed(
@@ -246,10 +250,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 supportsPhysicalHoldGesture: true
             )
         }
-        chromecastBLE.onAudioStopped = { [weak self] reason in
+        chromecastBLE.onAudioStopped = { [weak self] reason, decodedAudioFrames in
             self?.x6Session.remoteAudioStopped(
                 remote: .chromecast,
-                reason: reason
+                reason: reason,
+                decodedAudioFrames: decodedAudioFrames
             )
         }
         chromecastBLE.onMicrophoneOpenFailed = { [weak self] code in

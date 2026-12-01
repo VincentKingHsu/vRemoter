@@ -37,7 +37,7 @@ final class BLEBridge: NSObject {
     /// the protocol reason so X6 can distinguish a native hold-to-talk stream
     /// from a host-requested persistent stream.
     var onAudioStarted: ((UInt8 /* reason */, Int /* sampleRate */) -> Void)?
-    var onAudioStopped: ((UInt8 /* reason */) -> Void)?
+    var onAudioStopped: ((UInt8 /* reason */, Int /* decoded audio frames */) -> Void)?
     var onMicrophoneOpenFailed: ((UInt16 /* code */) -> Void)?
     /// Called when the device connection state changes.
     var onConnectionChanged: ((Bool) -> Void)?
@@ -374,7 +374,7 @@ final class BLEBridge: NSObject {
         stopKeepAliveTimer()
         if wasStreaming {
             notifyStreaming(false)
-            onAudioStopped?(reason)
+            onAudioStopped?(reason, streamFrameCount)
         }
         levelSumSq = 0
         levelCount = 0
