@@ -47,7 +47,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let x6SearchSuppressor = X6SearchSuppressor()
     private let doubaoAudioState = DoubaoAudioStateMonitor()
     private lazy var x6Session = X6SessionCoordinator(
-        doubaoState: doubaoAudioState
+        doubaoState: doubaoAudioState,
+        compatibility: { DoubaoAudioStateMonitor.sessionCompatibilityActive }
     )
     private let debugWindow = DebugWindowController()
     private let updateWindow = UpdateWindowController()
@@ -167,6 +168,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         x6SearchSuppressor.onTriggerUpObserved = { [weak self] synthetic in
             self?.x6Session.triggerUpObserved(isSynthetic: synthetic)
         }
+        x6SearchSuppressor.onTriggerComboObserved = { [weak self] in
+            self?.x6Session.triggerComboObserved()
+        }
         x6BLE.onConnectionChanged = { [weak self] connected in
             self?.x6BLEConnected = connected
             AppAnalytics.signal(
@@ -194,6 +198,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         x6BLE.onAudioStopped = { [weak self] reason in
             self?.x6Session.remoteAudioStopped(remote: .x6, reason: reason)
+        }
+        x6BLE.onFirstAudioFrame = { [weak self] in
+            self?.x6Session.remoteAudioFrameReceived(remote: .x6)
         }
         x6BLE.onMicrophoneOpenFailed = { [weak self] code in
             self?.x6Session.remoteMicrophoneOpenFailed(
@@ -252,6 +259,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reason: reason
             )
         }
+        chromecastBLE.onFirstAudioFrame = { [weak self] in
+            self?.x6Session.remoteAudioFrameReceived(remote: .chromecast)
+        }
         chromecastBLE.onMicrophoneOpenFailed = { [weak self] code in
             self?.x6Session.remoteMicrophoneOpenFailed(
                 remote: .chromecast,
@@ -267,6 +277,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         x6Session.onMicrophoneCloseRequested = { [weak self] in
             self?.closeAllRemoteMicrophones()
+        }
+        x6Session.onRemoteMicrophoneCloseRequested = { [weak self] remote in
+            switch remote {
+            case .x6: self?.x6BLE.closeMicrophone(force: true)
+            case .chromecast: self?.chromecastBLE.closeMicrophone(force: true)
+            }
         }
         x6Session.onMicrophoneOpenRequested = {
             [weak self] remote, bypassDebounce in
@@ -484,11 +500,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let anyBLE = x6BLEConnected || chromecastBLEConnected
         let doubaoSnapshot = doubaoAudioState.snapshotNow()
         let doubaoUsesVRemote = doubaoSnapshot.inputDeviceNames.contains("vRemoteDr 2ch")
+        let hostLabel = doubaoAudioState.activeHostTitle
+            ?? L10n.text("输入法", "Input method")
+        // WeChat Input Method has no microphone picker and records from the
+        // system default input device, so the virtual device has to be selected
+        // there before the remote audio can reach it.
+        let defaultInputIsVRemote = AudioPipe.defaultInputDeviceName() == "vRemoteDr 2ch"
+        let needsDefaultInputDevice =
+            doubaoAudioState.activeHostBundleID == VoiceInputHost.weType.bundleIDs.first
+            && !defaultInputIsVRemote
+        let macMicOffNeedsVirtualDevice =
+            !AudioPipe.shared.isMacInputEnabled && !defaultInputIsVRemote
+        let currentInputSource = DoubaoAudioStateMonitor.currentInputSourceBundleID()
+        let unsupportedInputSource =
+            AppStorage.voiceInputHost == .automatic
+            && currentInputSource != nil
+            && VoiceInputHost.host(forBundleID: currentInputSource!) == nil
         let statusText: String
-        if doubaoSnapshot.isRecording && !doubaoUsesVRemote {
-            statusText = L10n.text("豆包输入设备错误", "Incorrect Doubao input")
+        if unsupportedInputSource {
+            statusText = L10n.text(
+                "当前输入源不支持语音键触发",
+                "Input source cannot trigger voice"
+            )
+        } else if doubaoSnapshot.isRecording && !doubaoUsesVRemote {
+            statusText = "\(hostLabel) · " + L10n.text("输入设备错误", "wrong input device")
+        } else if macMicOffNeedsVirtualDevice {
+            statusText = L10n.text(
+                "请把系统输入设备设为 vRemoteDr 2ch",
+                "Set system input to vRemoteDr 2ch"
+            )
         } else if remoteStreaming {
             statusText = L10n.text("遥控器录音中", "Remote recording")
+        } else if needsDefaultInputDevice {
+            statusText = L10n.text(
+                "请把系统输入设备设为 vRemoteDr 2ch",
+                "Set system input to vRemoteDr 2ch"
+            )
         } else if anyHID && anyBLE {
             statusText = L10n.text("已就绪", "Ready")
         } else if anyHID || anyBLE {
@@ -507,6 +554,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             remoteInputEnabled: AudioPipe.shared.isRemoteInputEnabled,
             doubaoIsRecording: doubaoSnapshot.isRecording,
             doubaoInput: doubaoSnapshot.deviceSummary,
+            inputMethodDetectionLimited:
+                DoubaoAudioStateMonitor.sessionCompatibilityActive,
+            macMicOffNeedsVirtualDevice: macMicOffNeedsVirtualDevice,
+            unsupportedInputSource: unsupportedInputSource,
             driverAvailable: AudioPipe.shared.isOutputDeviceAvailable,
             x6Connected: x6HIDConnected || x6BLEConnected,
             chromecastConnected: chromecastHIDConnected || chromecastBLEConnected,
@@ -545,8 +596,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self?.updateStatus()
         }
+        x6Session.onSessionWillOpen = { [weak self] in
+            self?.doubaoAudioState.syncTriggerToCurrentInputSource()
+        }
+        doubaoAudioState.onAutomaticHostAdopted = { [weak self] host in
+            self?.debugWindow.adoptAutomaticHost(host)
+            self?.updateStatus()
+        }
         debugWindow.onInputTriggerChanged = { [weak self] in
             self?.x6SearchSuppressor.triggerConfigurationDidChange()
+        }
+        debugWindow.onVoiceInputHostChanged = { [weak self] in
+            // The monitored bundle IDs changed; reset automatic-adoption cache
+            // and re-read immediately so the trigger and status stay in sync.
+            self?.doubaoAudioState.handleVoiceInputHostChanged()
+            self?.updateStatus()
         }
         debugWindow.onRemoteMappingEnabledChanged = { [weak self] remote, enabled in
             switch remote {

@@ -38,6 +38,7 @@ final class BLEBridge: NSObject {
     /// from a host-requested persistent stream.
     var onAudioStarted: ((UInt8 /* reason */, Int /* sampleRate */) -> Void)?
     var onAudioStopped: ((UInt8 /* reason */) -> Void)?
+    var onFirstAudioFrame: (() -> Void)?
     var onMicrophoneOpenFailed: ((UInt16 /* code */) -> Void)?
     /// Called when the device connection state changes.
     var onConnectionChanged: ((Bool) -> Void)?
@@ -720,6 +721,9 @@ extension BLEBridge: CBPeripheralDelegate {
             $0 += Int64($1) * Int64($1)
         }
         streamFrameCount += 1
+        if streamFrameCount == 1 {
+            onFirstAudioFrame?()
+        }
         streamSampleCount += frame.samples.count
         streamPeak = max(streamPeak, framePeak)
         streamSumSquares += frameSumSquares

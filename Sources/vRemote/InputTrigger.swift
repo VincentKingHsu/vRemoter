@@ -1,3 +1,4 @@
+import Carbon
 import CoreGraphics
 import Foundation
 
@@ -50,6 +51,9 @@ enum Key {
     /// keyboards, Bluetooth buttons, and external remappers.
     static let syntheticMarker: Int64 = 0x4D_49_52_42 // "MIRB"
 
+    /// Interval between the two edges of a synthesized tap.
+    private static let tapInterval: TimeInterval = 0.06
+
     static func triggerDown(_ trigger: InputTriggerKey = AppStorage.inputTriggerKey) {
         post(trigger: trigger, keyDown: true)
     }
@@ -63,9 +67,9 @@ enum Key {
         _ trigger: InputTriggerKey = AppStorage.inputTriggerKey,
         completion: (() -> Void)? = nil
     ) {
-        triggerDown(trigger)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            triggerUp(trigger)
+        post(trigger: trigger, keyDown: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + tapInterval) {
+            post(trigger: trigger, keyDown: false)
             completion?()
         }
     }
@@ -80,9 +84,13 @@ enum Key {
         event.flags = keyDown ? trigger.flag : []
         event.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
         event.post(tap: .cghidEventTap)
+        if keyDown, IsSecureEventInputEnabled() {
+            print("[KEY] ⚠️ 安全输入已启用，注入的修饰键可能被系统丢弃")
+        }
         print(
             "[KEY] synthetic \(trigger.title) " +
-            (keyDown ? "DOWN" : "UP")
+            (keyDown ? "DOWN" : "UP") +
+            " flags=0x\(String(event.flags.rawValue, radix: 16))"
         )
     }
 }

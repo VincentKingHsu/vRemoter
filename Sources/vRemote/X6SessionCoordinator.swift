@@ -18,6 +18,10 @@ protocol DoubaoAudioStateProviding: AnyObject {
         get set
     }
 
+    /// Name of the input method currently being observed, so user-facing status
+    /// text stays correct for WeChat Input Method as well as Doubao.
+    var activeHostTitle: String? { get }
+
     func start()
     func stop()
     func snapshotNow() -> DoubaoAudioStateMonitor.Snapshot
@@ -61,12 +65,18 @@ final class X6SessionCoordinator {
 
     private static let remoteHoldThreshold: TimeInterval = 0.55
     private static let openConfirmationTimeout: TimeInterval = 1.0
+    private static let firstAudioFrameTimeout: TimeInterval = 0.3
     private static let closeVerificationTimeout: TimeInterval = 1.2
     private static let maximumOpenAttempts = 3
 
     private let doubaoState: any DoubaoAudioStateProviding
     private let setRemoteRouteActive: (Bool) -> Void
-    private let triggerTap: () -> Void
+    private let triggerTap: (InputTriggerKey) -> Void
+    private let triggerDown: (InputTriggerKey) -> Void
+    private let triggerUp: (InputTriggerKey) -> Void
+    private let triggerKeyProvider: () -> InputTriggerKey
+    private let triggerStyleProvider: () -> VoiceTriggerStyle
+    private let compatibilityProvider: () -> Bool
     private let now: () -> Date
 
     private var phase: Phase = .closed
@@ -74,8 +84,19 @@ final class X6SessionCoordinator {
     private var generation: UInt64 = 0
     private var routeActive = false
     private var sessionRemote: VoiceRemoteID?
+
+    /// Trigger configuration captured once when the session opens. The
+    /// compatibility poller can adopt a different host mid-session; a
+    /// synthetic DOWN and its matching UP must still use one configuration.
+    private var sessionTriggerKey: InputTriggerKey?
+    private var sessionTriggerStyle: VoiceTriggerStyle?
+
     private var streamingRemotes = Set<VoiceRemoteID>()
     private var openRequestedRemote: VoiceRemoteID?
+    private var openRequestedAttempt = 1
+    private var reopenAfterStop: (remote: VoiceRemoteID, attempt: Int)?
+    private var firstFrameWorkItem: DispatchWorkItem?
+    private var firstFrameRemote: VoiceRemoteID?
     private var physicalVoiceGestures = [VoiceRemoteID: PhysicalVoiceGesture]()
 
     private var routeCloseWorkItem: DispatchWorkItem?
@@ -84,10 +105,16 @@ final class X6SessionCoordinator {
     private var openRetryWorkItem: DispatchWorkItem?
     private var openConfirmationWorkItem: DispatchWorkItem?
 
+    /// True while this coordinator is holding the synthetic trigger down for
+    /// push-to-talk recognition. Tracked so a stuck trigger is never left
+    /// behind when a session ends.
+    private var triggerIsHeld = false
+
     var preferredRemoteProvider: (() -> VoiceRemoteID?)?
     var onMicrophoneOpenRequested:
         ((VoiceRemoteID, Bool) -> RemoteMicrophoneOpenResult)?
     var onMicrophoneCloseRequested: (() -> Void)?
+    var onRemoteMicrophoneCloseRequested: ((VoiceRemoteID) -> Void)?
     var onStateChanged: ((String) -> Void)?
 
     init(
@@ -95,12 +122,26 @@ final class X6SessionCoordinator {
         setRemoteRouteActive: @escaping (Bool) -> Void = {
             AudioPipe.shared.setRemoteActive($0)
         },
-        triggerTap: @escaping () -> Void = { Key.triggerTap() },
+        triggerTap: @escaping (InputTriggerKey) -> Void = { Key.triggerTap($0) },
+        triggerDown: @escaping (InputTriggerKey) -> Void = { Key.triggerDown($0) },
+        triggerUp: @escaping (InputTriggerKey) -> Void = { Key.triggerUp($0) },
+        triggerKey: @escaping () -> InputTriggerKey = {
+            AppStorage.inputTriggerKey
+        },
+        triggerStyle: @escaping () -> VoiceTriggerStyle = {
+            AppStorage.voiceTriggerStyle
+        },
+        compatibility: @escaping () -> Bool = { AppStorage.voiceCompatibility },
         now: @escaping () -> Date = Date.init
     ) {
         self.doubaoState = doubaoState
         self.setRemoteRouteActive = setRemoteRouteActive
         self.triggerTap = triggerTap
+        self.triggerDown = triggerDown
+        self.triggerUp = triggerUp
+        self.triggerKeyProvider = triggerKey
+        self.triggerStyleProvider = triggerStyle
+        self.compatibilityProvider = compatibility
         self.now = now
     }
 
@@ -123,6 +164,29 @@ final class X6SessionCoordinator {
 
     // MARK: - ATVV transport
 
+    /// One-shot hook invoked at the exact moment a session opens, before any
+    /// synthetic trigger is emitted. Compatibility mode uses it to read the
+    /// live keyboard input source instead of relying on the 2s poll cache.
+    var onSessionWillOpen: (() -> Void)?
+
+    /// Resolve the live input source first (the hook may adopt a new host and
+    /// rewrite the user defaults), then freeze that result for this session.
+    private func captureSessionTrigger() {
+        let key = triggerKeyProvider()
+        let style = triggerStyleProvider()
+        sessionTriggerKey = key
+        sessionTriggerStyle = style
+        print(
+            "[TRIGGER] session locked key=\(key.title) " +
+            "style=\(style.rawValue)"
+        )
+    }
+
+    private func clearSessionTrigger() {
+        sessionTriggerKey = nil
+        sessionTriggerStyle = nil
+    }
+
     func remoteAudioStarted(
         remote: VoiceRemoteID,
         reason: UInt8,
@@ -130,6 +194,8 @@ final class X6SessionCoordinator {
     ) {
         let snapshot = doubaoState.snapshotNow()
         let inserted = streamingRemotes.insert(remote).inserted
+        let hostRequestedAttempt =
+            openRequestedRemote == remote ? openRequestedAttempt : nil
         if openRequestedRemote == remote {
             openRequestedRemote = nil
             openConfirmationWorkItem?.cancel()
@@ -189,7 +255,14 @@ final class X6SessionCoordinator {
 
         switch phase {
         case .opening, .open:
-            publish("豆包录音中 · 遥控器已接入")
+            publish("\(hostLabel)录音中 · 遥控器已接入")
+            // Chromecast can acknowledge MIC_OPEN with AUDIO_START but never
+            // send a frame after a very short tap. Reopen that silent stream.
+            if remote == .chromecast, reason == 0x00,
+               let attempt = hostRequestedAttempt
+            {
+                scheduleFirstFrameWatchdog(remote: remote, attempt: attempt)
+            }
 
         case .closed:
             // Chromecast reserves reason 0x03 for a physical voice press, so
@@ -230,7 +303,12 @@ final class X6SessionCoordinator {
         }
     }
 
+    func remoteAudioFrameReceived(remote: VoiceRemoteID) {
+        cancelFirstFrameWatchdog(for: remote)
+    }
+
     func remoteAudioStopped(remote: VoiceRemoteID, reason: UInt8) {
+        cancelFirstFrameWatchdog(for: remote)
         streamingRemotes.remove(remote)
         if openRequestedRemote == remote {
             openRequestedRemote = nil
@@ -283,7 +361,17 @@ final class X6SessionCoordinator {
                 bypassDebounce: true,
                 attempt: 1
             )
-            publish("豆包录音中 · 遥控器持续收音")
+            publish("\(hostLabel)录音中 · 遥控器持续收音")
+            return
+        }
+
+        // Push-to-talk: lifting the remote voice key ends the utterance, so
+        // recognition has to close with it instead of staying latched.
+        if sessionUsesPushToTalk, phase == .opening || phase == .open {
+            print(
+                "[VOICE-SESSION] push-to-talk release remote=\(remote.rawValue)"
+            )
+            closeRecognitionFromRemote(reason: "push-to-talk release")
             return
         }
 
@@ -293,11 +381,22 @@ final class X6SessionCoordinator {
             " phase=\(phase.rawValue)"
         )
 
+        if let pending = reopenAfterStop, pending.remote == remote {
+            reopenAfterStop = nil
+            guard phase == .opening || phase == .open else { return }
+            requestRemoteTransportOpen(
+                remote,
+                bypassDebounce: true,
+                attempt: pending.attempt
+            )
+            return
+        }
+
         // Do not automatically reopen a generic transport STOP. X6 may emit
         // it immediately before its HID toggle-off edge. Only the proven
         // Chromecast physical-tap path above performs an immediate recovery.
         if phase == .open || phase == .opening {
-            publish("豆包仍开启 · 遥控器音频已停止")
+            publish("\(hostLabel)仍开启 · 遥控器音频已停止")
         } else if streamingRemotes.isEmpty {
             scheduleRouteClose(after: 0.08)
         }
@@ -306,6 +405,10 @@ final class X6SessionCoordinator {
     func remoteDisconnected(_ remote: VoiceRemoteID) {
         streamingRemotes.remove(remote)
         physicalVoiceGestures.removeValue(forKey: remote)
+        cancelFirstFrameWatchdog(for: remote)
+        if reopenAfterStop?.remote == remote {
+            reopenAfterStop = nil
+        }
         if openRequestedRemote == remote {
             openRequestedRemote = nil
             openRetryWorkItem?.cancel()
@@ -316,9 +419,23 @@ final class X6SessionCoordinator {
 
         guard sessionRemote == remote else { return }
         sessionRemote = preferredRemoteProvider?()
-        guard phase == .opening || phase == .open,
-              let replacement = sessionRemote
-        else { return }
+        // A provider that still names the remote which just disconnected is
+        // not a replacement; treat it as "nothing left to carry the session".
+        if sessionRemote == remote { sessionRemote = nil }
+        guard phase == .opening || phase == .open else { return }
+        guard let replacement = sessionRemote else {
+            // Nothing can carry audio for this session any more. Leaving the
+            // phase latched open kept the audio route and the input method
+            // running for minutes after a disconnect, and the next gesture was
+            // then interpreted as "already recording" and closed instead of
+            // opened. Close the session so the next gesture starts clean.
+            print(
+                "[VOICE-SESSION] no replacement remote after disconnect " +
+                "remote=\(remote.rawValue); closing session"
+            )
+            beginClosing(sendTrigger: true, reason: "remote disconnected")
+            return
+        }
         requestRemoteTransportOpen(
             replacement,
             bypassDebounce: false,
@@ -399,8 +516,38 @@ final class X6SessionCoordinator {
             "[TRIGGER] UP source=keyboard phase=\(phase.rawValue) " +
             "owner=\(owner.rawValue)"
         )
+        // Compatibility push-to-talk: the physical release is the only
+        // reliable end-of-utterance signal, so close on it instead of waiting
+        // for a capture-state reconciliation that can never arrive.
+        if compatibilityProvider(),
+           sessionUsesPushToTalk,
+           phase == .opening || phase == .open
+        {
+            closeRecognitionFromRemote(reason: "push-to-talk release (compat)")
+            return
+        }
         reconcileSoon(after: 0.03)
         reconcileSoon(after: 0.15)
+    }
+
+    /// A physical trigger press turned out to be part of a keyboard shortcut
+    /// (for example ⌥+← or ⌥+Delete). The DOWN edge had already opened the
+    /// session optimistically, so undo that state instead of leaving the
+    /// compatibility-mode phase latched open with no recognition running.
+    func triggerComboObserved() {
+        guard phase == .opening || phase == .open,
+              owner == .keyboard
+        else { return }
+        generation &+= 1
+        cancelScheduledWork()
+        phase = .closed
+        owner = .none
+        sessionRemote = nil
+        clearSessionTrigger()
+        physicalVoiceGestures.removeAll()
+        closeRouteAndTransports()
+        print("[VOICE-SESSION] keyboard combo ignored; opening cancelled")
+        publish("组合键已忽略")
     }
 
     // MARK: - Lifecycle / manual control
@@ -412,6 +559,8 @@ final class X6SessionCoordinator {
         owner = .none
         sessionRemote = nil
         physicalVoiceGestures.removeAll()
+        releaseHeldTrigger()
+        clearSessionTrigger()
         closeRouteAndTransports()
         publish("已手动关闭")
     }
@@ -444,11 +593,11 @@ final class X6SessionCoordinator {
                         attempt: 1
                     )
                 }
-                publish("豆包录音中 · \(snapshot.deviceSummary)")
+                publish("\(hostLabel)录音中 · \(snapshot.deviceSummary)")
 
             case .open:
                 activateRemoteRoute()
-                publish("豆包录音中 · \(snapshot.deviceSummary)")
+                publish("\(hostLabel)录音中 · \(snapshot.deviceSummary)")
 
             case .closing:
                 // CoreAudio can remain active briefly after the trigger has
@@ -468,19 +617,22 @@ final class X6SessionCoordinator {
                 // The opening verification owns this transient idle window.
                 break
             case .open, .closing:
+                // Compatibility mode cannot observe capture state, so an
+                // idle-looking snapshot must never tear down a live session.
+                if compatibilityProvider() { return }
                 finalizeClosed(reason: "Doubao inactive")
             case .closed:
                 if routeActive || !streamingRemotes.isEmpty {
                     closeRouteAndTransports()
                 }
             }
-            publish("豆包已就绪")
+            publish("\(hostLabel)已就绪")
 
         case .unavailable:
             if phase != .opening {
                 finalizeClosed(reason: "Doubao unavailable")
             }
-            publish("等待豆包输入法")
+            publish("等待\(hostLabel)")
         }
     }
 
@@ -492,6 +644,10 @@ final class X6SessionCoordinator {
         phase = .open
         owner = .keyboard
         sessionRemote = preferredRemoteProvider?()
+        // The recognition was opened by a real key press, so no synthetic
+        // open trigger is sent. Still freeze the config in case a remote
+        // release later needs a synthetic close trigger.
+        captureSessionTrigger()
         activateRemoteRoute()
         print(
             "[VOICE-SESSION] Doubao external activation adopted " +
@@ -504,12 +660,14 @@ final class X6SessionCoordinator {
                 attempt: 1
             )
         }
-        publish("豆包录音中 · \(snapshot.deviceSummary)")
+        publish("\(hostLabel)录音中 · \(snapshot.deviceSummary)")
     }
 
     // MARK: - State transitions
 
     private func beginOpeningWithoutRemote() {
+        onSessionWillOpen?()
+        captureSessionTrigger()
         generation &+= 1
         cancelScheduledWork()
         phase = .opening
@@ -526,6 +684,11 @@ final class X6SessionCoordinator {
         sendTrigger: Bool,
         requestTransportImmediately: Bool
     ) {
+        // Resolve the trigger from the live input source before this session
+        // emits anything. Once open, the trigger is fixed for the whole
+        // session so a push-to-talk DOWN always pairs with the same UP.
+        onSessionWillOpen?()
+        captureSessionTrigger()
         generation &+= 1
         cancelScheduledWork()
         phase = .opening
@@ -533,7 +696,7 @@ final class X6SessionCoordinator {
         sessionRemote = remote
         activateRemoteRoute()
         if sendTrigger {
-            triggerTap()
+            sendOpenTrigger()
         }
         if requestTransportImmediately {
             requestRemoteTransportOpen(
@@ -545,9 +708,54 @@ final class X6SessionCoordinator {
         scheduleStartVerification(for: generation)
         publish(
             owner == .keyboard
-                ? "豆包正在启动 · 遥控器已预热"
-                : "遥控器已启动 · 正在打开豆包"
+                ? "\(hostLabel)正在启动 · 遥控器已预热"
+                : "遥控器已启动 · 正在打开\(hostLabel)"
         )
+    }
+
+    // MARK: - Trigger emission
+
+    /// Doubao toggles on a short modifier tap; WeChat Input Method is driven by
+    /// a held trigger. An open session always uses its locked style so a
+    /// mid-session host adoption cannot change an in-flight DOWN/UP pair.
+    private var sessionUsesPushToTalk: Bool {
+        (sessionTriggerStyle ?? triggerStyleProvider()) == .pushToTalk
+    }
+
+    private var sessionTrigger: InputTriggerKey {
+        sessionTriggerKey ?? triggerKeyProvider()
+    }
+
+    /// User-facing name of the input method being driven.
+    private var hostLabel: String {
+        doubaoState.activeHostTitle ?? "输入法"
+    }
+
+    private func sendOpenTrigger() {
+        guard sessionUsesPushToTalk else {
+            triggerTap(sessionTrigger)
+            return
+        }
+        guard !triggerIsHeld else { return }
+        triggerIsHeld = true
+        triggerDown(sessionTrigger)
+        print("[TRIGGER] push-to-talk DOWN")
+    }
+
+    private func sendCloseTrigger() {
+        guard sessionUsesPushToTalk else {
+            triggerTap(sessionTrigger)
+            return
+        }
+        releaseHeldTrigger()
+    }
+
+    /// Guarantees the synthetic trigger is never left down when a session ends.
+    private func releaseHeldTrigger() {
+        guard triggerIsHeld else { return }
+        triggerIsHeld = false
+        triggerUp(sessionTrigger)
+        print("[TRIGGER] push-to-talk UP")
     }
 
     private func closeRecognitionFromRemote(reason: String) {
@@ -575,7 +783,7 @@ final class X6SessionCoordinator {
         owner = .none
         openRequestedRemote = nil
         if sendTrigger {
-            triggerTap()
+            sendCloseTrigger()
         }
         scheduleRouteClose(after: 0.10)
         scheduleCloseVerification(for: generation)
@@ -593,6 +801,8 @@ final class X6SessionCoordinator {
         owner = .none
         sessionRemote = nil
         physicalVoiceGestures.removeAll()
+        releaseHeldTrigger()
+        clearSessionTrigger()
         closeRouteAndTransports()
         print("[VOICE-SESSION] closed reason=\(reason)")
     }
@@ -621,6 +831,7 @@ final class X6SessionCoordinator {
         switch result {
         case .sent:
             openRequestedRemote = remote
+            openRequestedAttempt = attempt
             scheduleOpenConfirmation(
                 remote: remote,
                 attempt: attempt,
@@ -730,6 +941,51 @@ final class X6SessionCoordinator {
         )
     }
 
+    /// Closes and reopens a stream the remote acknowledged but never fed
+    /// with audio. The reopen waits for AUDIO_STOP so the bridge is idle.
+    private func scheduleFirstFrameWatchdog(
+        remote: VoiceRemoteID,
+        attempt: Int
+    ) {
+        firstFrameWorkItem?.cancel()
+        firstFrameRemote = remote
+        let expectedGeneration = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.generation == expectedGeneration,
+                  self.streamingRemotes.contains(remote),
+                  self.phase == .opening || self.phase == .open
+            else { return }
+            self.firstFrameWorkItem = nil
+            self.firstFrameRemote = nil
+            guard attempt < Self.maximumOpenAttempts else {
+                print(
+                    "[VOICE-SESSION] MIC_OPEN acked but no audio; " +
+                    "retries exhausted remote=\(remote.rawValue)"
+                )
+                return
+            }
+            print(
+                "[VOICE-SESSION] MIC_OPEN acked but no audio; reopening " +
+                "remote=\(remote.rawValue) attempt=\(attempt + 1)"
+            )
+            self.reopenAfterStop = (remote, attempt + 1)
+            self.onRemoteMicrophoneCloseRequested?(remote)
+        }
+        firstFrameWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.firstAudioFrameTimeout,
+            execute: work
+        )
+    }
+
+    private func cancelFirstFrameWatchdog(for remote: VoiceRemoteID) {
+        guard firstFrameRemote == remote else { return }
+        firstFrameWorkItem?.cancel()
+        firstFrameWorkItem = nil
+        firstFrameRemote = nil
+    }
+
     // MARK: - Verification and route lifecycle
 
     private func scheduleStartVerification(for expectedGeneration: UInt64) {
@@ -741,12 +997,39 @@ final class X6SessionCoordinator {
             else { return }
             self.startVerificationWorkItem = nil
             let snapshot = self.doubaoState.snapshotNow()
+
+            // Compatibility mode (macOS < 14.2): capture state is unobservable,
+            // so "the input-method process is alive" is the strongest signal
+            // available. Keep the session open and let trigger events own the
+            // rest of its lifetime.
+            if self.compatibilityProvider() {
+                guard snapshot.state != .unavailable else {
+                    self.finalizeClosed(reason: "opening timeout")
+                    self.publish("\(self.hostLabel)未启动 · 遥控器自动关闭")
+                    return
+                }
+                self.phase = .open
+                self.activateRemoteRoute()
+                if let remote = self.sessionRemote,
+                   !self.streamingRemotes.contains(remote),
+                   self.openRequestedRemote != remote
+                {
+                    self.requestRemoteTransportOpen(
+                        remote,
+                        bypassDebounce: false,
+                        attempt: 1
+                    )
+                }
+                self.publish("\(self.hostLabel)录音中 · 兼容模式")
+                return
+            }
+
             if snapshot.isRecording {
                 self.handleDoubaoSnapshot(snapshot)
                 return
             }
             self.finalizeClosed(reason: "opening timeout")
-            self.publish("豆包未启动 · 遥控器自动关闭")
+            self.publish("\(self.hostLabel)未启动 · 遥控器自动关闭")
         }
         startVerificationWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
@@ -775,13 +1058,13 @@ final class X6SessionCoordinator {
                         attempt: 1
                     )
                 }
-                self.publish("豆包仍在录音 · 请再次关闭")
+                self.publish("\(self.hostLabel)仍在录音 · 请再次关闭")
                 print(
                     "[VOICE-SESSION] close not observed; restored open state"
                 )
             } else {
                 self.finalizeClosed(reason: "close verification")
-                self.publish("豆包已就绪")
+                self.publish("\(self.hostLabel)已就绪")
             }
         }
         closeVerificationWorkItem = work
@@ -855,6 +1138,10 @@ final class X6SessionCoordinator {
         openRetryWorkItem = nil
         openConfirmationWorkItem?.cancel()
         openConfirmationWorkItem = nil
+        firstFrameWorkItem?.cancel()
+        firstFrameWorkItem = nil
+        firstFrameRemote = nil
+        reopenAfterStop = nil
     }
 
     private func publish(_ status: String) {

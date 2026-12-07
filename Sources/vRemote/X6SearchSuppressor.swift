@@ -10,9 +10,17 @@ final class X6SearchSuppressor {
     private var tapPort: CFMachPort?
     private var armedUntil = Date.distantPast
     private var triggerKeysDown = Set<Int64>()
+    /// Trigger key codes whose current press is part of a keyboard shortcut
+    /// (another non-modifier key was pressed while the trigger was held).
+    private var comboTainted = Set<Int64>()
+    /// Trigger key codes whose press has already been reported to the
+    /// coordinator, so the matching release must still be reported.
+    private var notifiedDown = Set<Int64>()
     private(set) var isAvailable = false
     var onTriggerDownObserved: ((Bool) -> Void)?
     var onTriggerUpObserved: ((Bool) -> Void)?
+    /// A trigger press turned out to be part of a keyboard shortcut.
+    var onTriggerComboObserved: (() -> Void)?
     // X6 can deliver the HID report roughly a second before macOS emits the
     // corresponding native Search action. Keep the gate open long enough for
     // that delayed event, while still limiting suppression to the current
@@ -47,6 +55,10 @@ final class X6SearchSuppressor {
             if type == .tapDisabledByTimeout
                 || type == .tapDisabledByUserInput
             {
+                print(
+                    "[X6-FILTER] ⚠️ event tap disabled " +
+                    (type == .tapDisabledByTimeout ? "by timeout" : "by user input")
+                )
                 if let tapPort = suppressor.tapPort {
                     CGEvent.tapEnable(tap: tapPort, enable: true)
                 }
@@ -124,20 +136,32 @@ final class X6SearchSuppressor {
     }
 
     func triggerConfigurationDidChange() {
-        triggerKeysDown.removeAll()
+        // Keep any physically held keys in `triggerKeysDown` / `notifiedDown` /
+        // `comboTainted` intact so switching input sources mid-hold still
+        // pairs the release edge with the original DOWN.
         print("[INPUT-TRIGGER] listening for \(AppStorage.inputTriggerKey.title)")
     }
 
     func stop() {
         armedUntil = .distantPast
         triggerKeysDown.removeAll()
+        comboTainted.removeAll()
+        notifiedDown.removeAll()
         if let tapPort {
             CGEvent.tapEnable(tap: tapPort, enable: false)
         }
         tapPort = nil
     }
 
-    private func observeTriggerEvent(
+    private static let modifierKeyCodes: Set<Int64> = {
+        var codes = Set<Int64>([0x39]) // caps lock
+        for key in InputTriggerKey.allCases {
+            codes.formUnion(key.keyCodes)
+        }
+        return codes
+    }()
+
+    func observeTriggerEvent(
         type: CGEventType,
         event: CGEvent,
         isSynthetic: Bool
@@ -147,8 +171,34 @@ final class X6SearchSuppressor {
         // before posting. Observing them again here would execute the same
         // microphone transition twice.
         guard !isSynthetic else { return }
+
+        // A shortcut such as ⌥+← or ⌥+Delete also starts with a trigger press.
+        // Mark every held trigger key as part of a combination so the
+        // coordinator never treats it as a voice gesture.
+        if (type == .keyDown || type == .keyUp),
+           !Self.modifierKeyCodes.contains(keyCode),
+           !triggerKeysDown.isEmpty
+        {
+            let newlyTainted = triggerKeysDown.filter { !comboTainted.contains($0) }
+            if !newlyTainted.isEmpty {
+                comboTainted.formUnion(newlyTainted)
+                print(
+                    "[OPTION-RAW] combo detected keyCode=0x" +
+                    String(keyCode, radix: 16) +
+                    " taints=" +
+                    newlyTainted.map { "0x" + String($0, radix: 16) }
+                        .joined(separator: ",")
+                )
+                if newlyTainted.contains(where: { notifiedDown.contains($0) }) {
+                    onTriggerComboObserved?()
+                }
+            }
+        }
+
         let trigger = AppStorage.inputTriggerKey
-        guard trigger.keyCodes.contains(keyCode) else { return }
+        guard trigger.keyCodes.contains(keyCode)
+            || triggerKeysDown.contains(keyCode)
+        else { return }
 
         // macOS normally reports modifier edges as `flagsChanged`, but on
         // some keyboards/input-method paths the DOWN edge arrives as a plain
@@ -188,9 +238,25 @@ final class X6SearchSuppressor {
         )
         if isDown {
             guard triggerKeysDown.insert(keyCode).inserted else { return }
+            if comboTainted.contains(keyCode) {
+                print(
+                    "[OPTION-RAW] combo press ignored keyCode=0x" +
+                    String(keyCode, radix: 16)
+                )
+                return
+            }
+            notifiedDown.insert(keyCode)
             onTriggerDownObserved?(isSynthetic)
         } else {
             guard triggerKeysDown.remove(keyCode) != nil else { return }
+            comboTainted.remove(keyCode)
+            guard notifiedDown.remove(keyCode) != nil else {
+                print(
+                    "[OPTION-RAW] combo release ignored keyCode=0x" +
+                    String(keyCode, radix: 16)
+                )
+                return
+            }
             onTriggerUpObserved?(isSynthetic)
         }
     }

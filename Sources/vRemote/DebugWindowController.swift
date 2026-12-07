@@ -250,6 +250,9 @@ private final class ConsoleViewModel: ObservableObject {
     @Published var remoteInputEnabled = true
     @Published var doubaoIsRecording = false
     @Published var doubaoInput = "--"
+    @Published var inputMethodDetectionLimited = false
+    @Published var macMicOffNeedsVirtualDevice = false
+    @Published var unsupportedInputSource = false
     @Published var driverAvailable = false
     @Published var macLevelDB = -120.0
     @Published var remoteLevelDB = -120.0
@@ -260,6 +263,8 @@ private final class ConsoleViewModel: ObservableObject {
     @Published var x6Connected = false
     @Published var chromecastConnected = false
     @Published var inputTriggerKey = AppStorage.inputTriggerKey
+    @Published var voiceInputHost = AppStorage.voiceInputHost
+    @Published var voiceTriggerStyle = AppStorage.voiceTriggerStyle
     @Published var activeModal: ConsoleModal?
     @Published var showX6MicHint = !UserDefaults.standard.bool(
         forKey: "vRemoter.hasCompletedX6MicTest"
@@ -272,15 +277,62 @@ private final class ConsoleViewModel: ObservableObject {
     var onMacInputEnabledChanged: ((Bool) -> Void)?
     var onRemoteInputEnabledChanged: ((Bool) -> Void)?
     var onInputTriggerChanged: (() -> Void)?
+    var onVoiceInputHostChanged: (() -> Void)?
     var onRemoteMappingEnabledChanged: ((SupportedRemoteID, Bool) -> Void)?
 
     var doubaoUsesVRemote: Bool { doubaoInput.contains("vRemoteDr 2ch") }
 
     func setInputTrigger(_ trigger: InputTriggerKey) {
+        guard voiceInputHost.allowsManualTriggerConfiguration else { return }
         guard inputTriggerKey != trigger else { return }
         inputTriggerKey = trigger
         AppStorage.inputTriggerKey = trigger
         onInputTriggerChanged?()
+    }
+
+    /// Switching the host also adopts the trigger that matches that input
+    /// method's own default shortcut, so nothing has to be reconfigured inside
+    /// the input method itself.
+    func setVoiceInputHost(_ host: VoiceInputHost) {
+        guard voiceInputHost != host else { return }
+        voiceInputHost = host
+        AppStorage.voiceInputHost = host
+        if let key = VoiceInputDefaults.triggerKey(for: host) {
+            inputTriggerKey = key
+            AppStorage.inputTriggerKey = key
+        }
+        if let style = VoiceInputDefaults.triggerStyle(for: host) {
+            voiceTriggerStyle = style
+            AppStorage.voiceTriggerStyle = style
+        }
+        onInputTriggerChanged?()
+        onVoiceInputHostChanged?()
+    }
+
+    func setVoiceTriggerStyle(_ style: VoiceTriggerStyle) {
+        guard voiceInputHost.allowsManualTriggerConfiguration else { return }
+        guard voiceTriggerStyle != style else { return }
+        voiceTriggerStyle = style
+        AppStorage.voiceTriggerStyle = style
+    }
+
+    /// Compatibility-mode automatic detection found the user's active input
+    /// method. Align the trigger without changing the user's `automatic`
+    /// selection, so switching input methods keeps voice input working.
+    func adoptAutomaticHost(_ host: VoiceInputHost) {
+        var triggerChanged = false
+        if let key = VoiceInputDefaults.triggerKey(for: host), inputTriggerKey != key {
+            inputTriggerKey = key
+            AppStorage.inputTriggerKey = key
+            triggerChanged = true
+        }
+        if let style = VoiceInputDefaults.triggerStyle(for: host),
+           voiceTriggerStyle != style
+        {
+            voiceTriggerStyle = style
+            AppStorage.voiceTriggerStyle = style
+        }
+        if triggerChanged { onInputTriggerChanged?() }
     }
 
     func setRemoteMappingEnabled(_ enabled: Bool, remote: SupportedRemoteID) {
@@ -413,17 +465,24 @@ private final class ConsoleViewModel: ObservableObject {
 }
 
 final class DebugWindowController: NSWindowController, NSWindowDelegate {
-    private static let windowSize = NSSize(width: 775, height: 658)
+    private static let windowSize = NSSize(width: 775, height: 700)
 
     var onStopMicrophone: (() -> Void)?
     var onRestartApp: (() -> Void)?
     var onMacInputEnabledChanged: ((Bool) -> Void)?
     var onRemoteInputEnabledChanged: ((Bool) -> Void)?
     var onInputTriggerChanged: (() -> Void)?
+    var onVoiceInputHostChanged: (() -> Void)?
     var onRemoteMappingEnabledChanged: ((SupportedRemoteID, Bool) -> Void)?
 
     private let model = ConsoleViewModel()
     private var permissionTimer: Timer?
+
+    /// Called by the compatibility-mode monitor when automatic detection
+    /// follows the user's input-method switch.
+    func adoptAutomaticHost(_ host: VoiceInputHost) {
+        model.adoptAutomaticHost(host)
+    }
 
     init() {
         let windowSize = Self.windowSize
@@ -462,6 +521,9 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
         model.onInputTriggerChanged = { [weak self] in
             self?.onInputTriggerChanged?()
         }
+        model.onVoiceInputHostChanged = { [weak self] in
+            self?.onVoiceInputHostChanged?()
+        }
         model.onRemoteMappingEnabledChanged = { [weak self] remote, enabled in
             self?.onRemoteMappingEnabledChanged?(remote, enabled)
         }
@@ -496,6 +558,9 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
         remoteInputEnabled: Bool,
         doubaoIsRecording: Bool,
         doubaoInput: String,
+        inputMethodDetectionLimited: Bool,
+        macMicOffNeedsVirtualDevice: Bool,
+        unsupportedInputSource: Bool,
         driverAvailable: Bool,
         x6Connected: Bool,
         chromecastConnected: Bool,
@@ -512,6 +577,9 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
             self.model.remoteInputEnabled = remoteInputEnabled
             self.model.doubaoIsRecording = doubaoIsRecording
             self.model.doubaoInput = doubaoInput
+            self.model.inputMethodDetectionLimited = inputMethodDetectionLimited
+            self.model.macMicOffNeedsVirtualDevice = macMicOffNeedsVirtualDevice
+            self.model.unsupportedInputSource = unsupportedInputSource
             self.model.driverAvailable = driverAvailable
             self.model.x6Connected = x6Connected
             self.model.chromecastConnected = chromecastConnected
@@ -566,23 +634,24 @@ private struct StudioMixerView: View {
             if model.selectedPage == .mixer {
                 Spacer().frame(height: 15)
                 mixer
-                    .frame(height: 288)
+                    .frame(height: 300)
                 Spacer().frame(height: 17)
                 statusPanel
-                    .frame(height: 230)
+                    .frame(height: 243)
             } else {
                 Spacer().frame(height: 15)
                 KeyMappingView(model: model)
-                    .frame(height: 535)
+                    .frame(height: 560)
             }
-        }
-        .padding(20)
-        .frame(width: 775, height: 658)
-        .background(ConsoleTheme.panel)
-        .overlay(alignment: .bottom) {
+            Spacer().frame(height: 12)
             supportLink
-                .padding(.bottom, 8)
+                .frame(height: 16)
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 9)
+        .frame(width: 775, height: 700)
+        .background(ConsoleTheme.panel)
         .sheet(item: $model.activeModal) { modal in
             switch modal {
             case .permission(let kind):
@@ -624,15 +693,16 @@ private struct StudioMixerView: View {
             Image(nsImage: LogoAsset.image)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 45, height: 45)
+                .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 1) {
                 Text("vRemoter")
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(ConsoleTheme.text)
                 Text(versionLabel)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(ConsoleTheme.secondary)
             }
+            Spacer().frame(width: 10)
             ConsolePageSelector(selection: $model.selectedPage)
                 .frame(width: 202)
             Spacer()
@@ -729,15 +799,21 @@ private struct StudioMixerView: View {
         VStack(spacing: 0) {
             StatusRow(
                 title: L10n.text("豆包输入设备", "Doubao input"),
-                value: model.doubaoIsRecording
-                    ? (model.doubaoUsesVRemote
-                        ? L10n.text("vRemoteDr 2ch · 录音中", "vRemoteDr 2ch · Recording")
-                        : model.doubaoInput)
-                    : L10n.text("当前未录音", "Not recording"),
-                tone: model.doubaoIsRecording && !model.doubaoUsesVRemote ? .error : .good,
-                action: model.doubaoIsRecording && !model.doubaoUsesVRemote
-                    ? L10n.text("设置方法", "Fix settings")
-                    : nil,
+                value: model.inputMethodDetectionLimited
+                    ? L10n.text("兼容模式 · 无法自动检测", "Compatibility · undetectable")
+                    : model.doubaoIsRecording
+                        ? (model.doubaoUsesVRemote
+                            ? L10n.text("vRemoteDr 2ch · 录音中", "vRemoteDr 2ch · Recording")
+                            : model.doubaoInput)
+                        : L10n.text("当前未录音", "Not recording"),
+                tone: model.inputMethodDetectionLimited
+                    ? .warning
+                    : (model.doubaoIsRecording && !model.doubaoUsesVRemote ? .error : .good),
+                action: model.inputMethodDetectionLimited
+                    ? L10n.text("说明", "Details")
+                    : (model.doubaoIsRecording && !model.doubaoUsesVRemote
+                        ? L10n.text("设置方法", "Fix settings")
+                        : nil),
                 onAction: { model.activeModal = .permission(.doubaoInput) }
             )
             StatusRow(
@@ -848,12 +924,14 @@ private struct KeyMappingView: View {
     var body: some View {
         VStack(spacing: 14) {
             triggerPanel
-                .frame(height: 116)
+                .frame(minHeight: 116)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 14) {
                 devicePanel
                     .frame(width: 238)
                 mappingPanel
             }
+            .frame(minHeight: 0, maxHeight: .infinity)
         }
     }
 
@@ -863,20 +941,87 @@ private struct KeyMappingView: View {
                 HStack(spacing: 7) {
                     Image(systemName: "waveform.badge.mic")
                         .foregroundStyle(ConsoleTheme.green)
-                    Text(L10n.text("豆包语音触发键", "Doubao voice trigger"))
+                    Text(L10n.text("语音输入法联动", "Voice input method"))
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(ConsoleTheme.text)
                 }
                 Text(L10n.text(
-                    "遥控器语音键与电脑键盘都使用这个按键控制豆包。这里必须与豆包输入法中的语音快捷键保持一致。",
-                    "The remote voice key and Mac keyboard both use this trigger. It must match Doubao Input Method's voice shortcut."
+                    "选择你要用遥控器控制的输入法。遥控器和电脑键盘共用同一个触发键，它必须与该输入法里的语音快捷键一致。",
+                    "Choose the input method the remote drives. The remote voice key and the Mac keyboard share one trigger, and it must match that input method's voice shortcut."
                 ))
                     .font(.system(size: 12.5))
                     .foregroundStyle(ConsoleTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if model.voiceInputHost == .weType {
+                    Label(
+                        L10n.text(
+                            "微信输入法没有麦克风选择器；请把系统默认输入设备设为 vRemoteDr 2ch。",
+                            "WeChat Input Method follows the system default input; set it to vRemoteDr 2ch."
+                        ),
+                        systemImage: "info.circle.fill"
+                    )
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(ConsoleTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.inputMethodDetectionLimited {
+                    Label(
+                        L10n.text(
+                            "兼容模式（macOS 13）无法自动检测输入法是否误用内建麦克风；" +
+                            "请手动确认输入法的录音设备是 vRemoteDr 2ch。",
+                            "Compatibility mode (macOS 13) cannot verify which mic the " +
+                            "input method uses; confirm it records from vRemoteDr 2ch."
+                        ),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(ConsoleTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.unsupportedInputSource {
+                    Label(
+                        L10n.text(
+                            "当前输入源不支持语音键触发，请切到豆包或微信输入法。",
+                            "Active input source cannot trigger voice; switch to Doubao or WeChat Input Method."
+                        ),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(ConsoleTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.macMicOffNeedsVirtualDevice {
+                    Label(
+                        L10n.text(
+                            "MacBook 麦克风已关闭，但系统默认输入不是 vRemoteDr 2ch；" +
+                            "输入法会录到静音/内建麦克风。请在 系统设置 → 声音 → 输入 切换。",
+                            "Mac mic is off but system input is not vRemoteDr 2ch; the " +
+                            "input method will hear silence. Change  System Settings → Sound → Input."
+                        ),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 10)
             VStack(alignment: .trailing, spacing: 7) {
+                Picker(
+                    L10n.text("输入法", "Input method"),
+                    selection: Binding(
+                        get: { model.voiceInputHost },
+                        set: model.setVoiceInputHost
+                    )
+                ) {
+                    ForEach(VoiceInputHost.allCases) { host in
+                        Text(host.title).tag(host)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 168)
+                .disabled(model.remoteStreaming)
+
                 Picker(
                     L10n.text("触发键", "Trigger"),
                     selection: Binding(
@@ -889,8 +1034,42 @@ private struct KeyMappingView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 158)
-                .disabled(model.remoteStreaming)
+                .frame(width: 168)
+                .disabled(
+                    model.remoteStreaming
+                        || !model.voiceInputHost.allowsManualTriggerConfiguration
+                )
+
+                Picker(
+                    L10n.text("触发方式", "Trigger style"),
+                    selection: Binding(
+                        get: { model.voiceTriggerStyle },
+                        set: model.setVoiceTriggerStyle
+                    )
+                ) {
+                    ForEach(VoiceTriggerStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 168)
+                .disabled(
+                    model.remoteStreaming
+                        || !model.voiceInputHost.allowsManualTriggerConfiguration
+                )
+
+                if !model.voiceInputHost.allowsManualTriggerConfiguration {
+                    Text(L10n.text(
+                        "自动检测模式下随输入法切换",
+                        "Follows active input method"
+                    ))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(ConsoleTheme.secondary)
+                } else if model.remoteStreaming {
+                    Text(L10n.text("录音结束后可修改", "Stop recording to change"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ConsoleTheme.tertiary)
+                }
                 if model.inputTriggerKey == .function {
                     Label(
                         L10n.text("Fn 需在本机测试", "Test Fn on this Mac"),
@@ -898,14 +1077,11 @@ private struct KeyMappingView: View {
                     )
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(ConsoleTheme.amber)
-                } else if model.remoteStreaming {
-                    Text(L10n.text("录音结束后可修改", "Stop recording to change"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(ConsoleTheme.tertiary)
                 }
             }
         }
         .padding(.horizontal, 19)
+        .padding(.vertical, 14)
         .background(panelBackground(ConsoleTheme.surface, radius: 17))
     }
 
@@ -1315,13 +1491,13 @@ private struct RemoteProductImage: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 112, height: 304)
+                        .frame(width: 98, height: 266)
                 } else {
                     Image(nsImage: image)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 92, height: 260)
+                        .frame(width: 84, height: 238)
                 }
             } else {
                 Label(
