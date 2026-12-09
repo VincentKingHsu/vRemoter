@@ -74,6 +74,11 @@ do {
     print("PASS: repeated AUDIO_START resets unsynchronized streams")
     print("PASS: AUDIO_START preserves a fresh AUDIO_SYNC")
     print("PASS: active-stream AUDIO_SYNC does not leak into next stream")
+
+    protocolHandler.resetHandshake()
+    require(protocolHandler.capabilities == nil, "resetHandshake did not clear capabilities")
+    require(protocolHandler.codec == nil, "resetHandshake did not clear codec")
+    print("PASS: resetHandshake clears capabilities and codec")
 } catch {
     FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8))
     exit(1)

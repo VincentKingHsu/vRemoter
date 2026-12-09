@@ -147,6 +147,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AppAnalytics.signal(
                 connected ? "Remote.HID.connected" : "Remote.HID.disconnected"
             )
+            if connected {
+                self?.x6BLE.setIdleScanningSuppressed(false)
+                self?.x6BLE.nudgeReconnect(reason: "X6 HID connected")
+            }
             self?.updateStatus()
         }
         // X6 does not emit a dependable HID edge on its first short press.
@@ -212,6 +216,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ? "Remote.Chromecast.HID.connected"
                     : "Remote.Chromecast.HID.disconnected"
             )
+            if connected {
+                self?.chromecastBLE.nudgeReconnect(reason: "Chromecast HID connected")
+                if let self, !self.x6HIDConnected, !self.x6BLEConnected, !self.x6BLE.hasSavedUUID {
+                    self.x6BLE.setIdleScanningSuppressed(true)
+                }
+            }
             self?.updateStatus()
         }
         chromecastBLE.onConnectionChanged = { [weak self] connected in
@@ -221,6 +231,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ? "Remote.Chromecast.BLE.connected"
                     : "Remote.Chromecast.BLE.disconnected"
             )
+            if connected, let self, !self.x6HIDConnected, !self.x6BLEConnected, !self.x6BLE.hasSavedUUID {
+                self.x6BLE.setIdleScanningSuppressed(true)
+            }
             if !connected {
                 self?.chromecastRemoteStreaming = false
                 self?.x6Session.remoteDisconnected(.chromecast)
@@ -285,10 +298,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         x6Session.start()
         x6SearchSuppressor.start()
+        if chromecastBLE.hasSavedUUID && !x6BLE.hasSavedUUID {
+            x6BLE.setIdleScanningSuppressed(true)
+        }
         x6.start()
         x6BLE.start()
         chromecastHID.start()
         chromecastBLE.start()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.x6BLE.pauseForSleep()
+            self?.chromecastBLE.pauseForSleep()
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.x6BLE.resumeFromWake()
+            self?.chromecastBLE.resumeFromWake()
+        }
 
         // Start the loopback engine eagerly so device binding is verified
         // before the first BLE audio packet arrives.

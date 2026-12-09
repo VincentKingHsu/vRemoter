@@ -66,6 +66,15 @@ final class ATVVProtocol {
         hasPendingSyncBeforeStart = false
     }
 
+    func resetHandshake() {
+        capabilities = nil
+        codec = nil
+        decoder.reset(predictor: 0, stepIndex: 0)
+        v10Sequence = 0
+        audioStreamActive = false
+        hasPendingSyncBeforeStart = false
+    }
+
     func micOpenCommand() throws -> Data {
         guard let capabilities, let codec else {
             throw BridgeError.protocolFailure("尚未完成 ATVV capabilities 协商")
