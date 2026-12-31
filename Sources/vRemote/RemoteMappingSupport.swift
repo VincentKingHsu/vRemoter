@@ -2,16 +2,12 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-enum SupportedRemoteID: String, CaseIterable, Identifiable, Codable {
-    case chromecast
-    case x6
-
-    var id: String { rawValue }
-
+extension SupportedRemoteID {
     var title: String {
         switch self {
         case .chromecast: "Chromecast Voice Remote"
         case .x6: "X6 Remote"
+        case .siriRemote2: L10n.text("Siri Remote（第 2 代）", "Siri Remote (2nd gen)")
         }
     }
 
@@ -19,6 +15,31 @@ enum SupportedRemoteID: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .chromecast: "18D1 · 9450"
         case .x6: "1D5A · C081"
+        case .siriRemote2: String(format: "%04X · %04X", SiriRemoteButton.vendorID, SiriRemoteButton.productID)
+        }
+    }
+}
+
+extension SiriRemoteButton {
+    var definition: RemoteButtonDefinition {
+        func key(_ title: String, _ symbol: String, _ target: RemoteMappingTarget) -> RemoteButtonDefinition {
+            RemoteButtonDefinition(id: rawValue, title: title, symbol: symbol,
+                                   defaultTarget: target, voiceControlled: self == .voice)
+        }
+        switch self {
+        case .up: return key(L10n.text("方向上", "Up"), "arrow.up", .arrowUp)
+        case .down: return key(L10n.text("方向下", "Down"), "arrow.down", .arrowDown)
+        case .left: return key(L10n.text("方向左", "Left"), "arrow.left", .arrowLeft)
+        case .right: return key(L10n.text("方向右", "Right"), "arrow.right", .arrowRight)
+        case .select: return key(L10n.text("确认", "Select"), "circle.inset.filled", .returnKey)
+        case .back: return key(L10n.text("返回", "Back"), "chevron.backward", .escape)
+        case .tv: return key("TV", "tv", .showDesktop)
+        case .voice: return key("Siri", "mic", .doubaoVoice)
+        case .playPause: return key(L10n.text("播放/暂停", "Play / Pause"), "playpause", .playPause)
+        case .mute: return key(L10n.text("静音", "Mute"), "speaker.slash", .mute)
+        case .volumeUp: return key(L10n.text("音量＋", "Volume Up"), "speaker.plus", .volumeUp)
+        case .volumeDown: return key(L10n.text("音量－", "Volume Down"), "speaker.minus", .volumeDown)
+        case .power: return key(L10n.text("电源", "Power"), "power", .disabled)
         }
     }
 }
@@ -71,6 +92,7 @@ enum RemoteProfiles {
         switch remote {
         case .chromecast: chromecastButtons
         case .x6: x6Buttons
+        case .siriRemote2: SiriRemoteButton.allCases.map(\.definition)
         }
     }
 
@@ -435,20 +457,30 @@ final class RemoteMappingStore: ObservableObject {
         remote: SupportedRemoteID,
         isDown: Bool
     ) {
+        resolvedAction(for: button, remote: remote)(isDown)
+    }
+
+    // Retain this action through key-up so edits or a reset during a press
+    // cannot change which shortcut is released.
+    func resolvedAction(
+        for button: RemoteButtonDefinition,
+        remote: SupportedRemoteID
+    ) -> (Bool) -> Void {
         let value = target(for: button, remote: remote)
         // 切换器会话期间：方向键左右重定向为 Tab / Shift+Tab（仅 keyDown 生效）。
         if AppSwitcherSession.shared.isActive,
            value == .arrowLeft || value == .arrowRight {
-            if isDown {
-                AppSwitcherSession.shared.redirectArrow(isRight: value == .arrowRight)
+            return { isDown in
+                if isDown {
+                    AppSwitcherSession.shared.redirectArrow(isRight: value == .arrowRight)
+                }
             }
-            return
         }
         if value == .custom {
-            customShortcut(for: button, remote: remote)?.post(isDown: isDown)
-        } else {
-            value.post(isDown: isDown)
+            let shortcut = customShortcut(for: button, remote: remote)
+            return { shortcut?.post(isDown: $0) }
         }
+        return { value.post(isDown: $0) }
     }
 
     func reset(_ remote: SupportedRemoteID) {

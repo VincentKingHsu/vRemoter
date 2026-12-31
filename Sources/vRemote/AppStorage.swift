@@ -1,6 +1,22 @@
 import Foundation
 
 enum AppStorage {
+    #if DEBUG
+    // SwiftPM's unbundled executable used the "vRemote" defaults domain.
+    // Copy only user choices. No recording, login or system permission state.
+    static func migrateDevPreferences(_ old: [String: Any], to defaults: UserDefaults) {
+        let marker = "vRemoter.importedUnbundledDevSettings"
+        guard !defaults.bool(forKey: marker) else { return }
+        let keys = [macInputEnabledKey, remoteInputEnabledKey, inputTriggerKeyKey,
+                    "vRemoter.appLanguage", "vRemoter.hasCompletedX6MicTest"]
+        let prefixes = ["remoteMapping.", "remoteMappingEnabled.", "remoteCustomMapping."]
+        for (key, value) in old where keys.contains(key) || prefixes.contains(where: key.hasPrefix) {
+            if defaults.object(forKey: key) == nil { defaults.set(value, forKey: key) }
+        }
+        defaults.set(true, forKey: marker)
+    }
+    #endif
+
     static let loggingEnabledKey = "loggingEnabled"
     static let recordingEnabledKey = "recordingEnabled"
     static let macInputEnabledKey = "macInputEnabled"

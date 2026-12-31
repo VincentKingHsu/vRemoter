@@ -101,6 +101,7 @@ private enum UpdateCheckResult {
 
 private enum UpdateServiceError: Error {
     case sourceUnavailable
+    case missingVersion
 }
 
 private enum UpdateDialog: Identifiable {
@@ -132,6 +133,10 @@ private actor GitHubUpdateService {
     }
 
     func checkForUpdate() async throws -> UpdateCheckResult {
+        #if DEBUG
+        // Never interpret the development placeholder as version 0.0.0.
+        guard currentVersion != "development" else { throw UpdateServiceError.missingVersion }
+        #endif
         let data: Data
         if releasesURL.isFileURL {
             data = try Data(contentsOf: releasesURL)
@@ -247,7 +252,12 @@ private final class UpdateWindowModel: ObservableObject {
                 present(result)
             } catch {
                 isChecking = false
-                if case UpdateServiceError.sourceUnavailable = error {
+                if case UpdateServiceError.missingVersion = error {
+                    dialog = .failure(L10n.text(
+                        "无法读取项目根目录的 VERSION。请检查版本号格式并重启开发版。",
+                        "Check the VERSION file in the project root and restart the development build."
+                    ))
+                } else if case UpdateServiceError.sourceUnavailable = error {
                     dialog = .failure(L10n.text(
                         "更新服务尚未上线，暂时无法检查版本。",
                         "The update service is not available yet."
@@ -339,8 +349,7 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
         let releasesURL = (info["VRReleasesURL"] as? String)
             .flatMap(URL.init(string:))
             ?? URL(string: "https://updates.vincentstudio.org/vremoter/releases.json")!
-        let version = info["CFBundleShortVersionString"] as? String ?? "development"
-        model = UpdateWindowModel(releasesURL: releasesURL, currentVersion: version)
+        model = UpdateWindowModel(releasesURL: releasesURL, currentVersion: BuildVersion.current)
 
         let size = NSSize(width: 500, height: 440)
         let window = NSWindow(

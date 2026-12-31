@@ -10,7 +10,7 @@ final class X6SearchSuppressor {
     private var tapPort: CFMachPort?
     private var armedUntil = Date.distantPast
     private var triggerKeysDown = Set<Int64>()
-    private(set) var isAvailable = false
+    var isAvailable: Bool { tapPort != nil }
     var onTriggerDownObserved: ((Bool) -> Void)?
     var onTriggerUpObserved: ((Bool) -> Void)?
     // X6 can deliver the HID report roughly a second before macOS emits the
@@ -20,12 +20,11 @@ final class X6SearchSuppressor {
     private let suppressionDuration: TimeInterval = 1.5
 
     func start() {
+        guard !isAvailable else { return }
         guard AXIsProcessTrusted() else {
-            isAvailable = false
             print("[X6-FILTER] accessibility permission unavailable")
             return
         }
-        isAvailable = true
 
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
@@ -133,6 +132,7 @@ final class X6SearchSuppressor {
         triggerKeysDown.removeAll()
         if let tapPort {
             CGEvent.tapEnable(tap: tapPort, enable: false)
+            CFMachPortInvalidate(tapPort)
         }
         tapPort = nil
     }

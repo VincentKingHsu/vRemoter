@@ -43,6 +43,7 @@ final class X6SessionCoordinator {
         case none
         case remote
         case keyboard
+        case siriRemote
     }
 
     private struct PhysicalVoiceGesture {
@@ -65,14 +66,56 @@ final class X6SessionCoordinator {
     private static let maximumOpenAttempts = 3
 
     private let doubaoState: any DoubaoAudioStateProviding
-    private let setRemoteRouteActive: (Bool) -> Void
+    private let setRoute: (AudioPipe.Route) -> Void
     private let triggerTap: () -> Void
     private let now: () -> Date
 
     private var phase: Phase = .closed
     private var owner: Owner = .none
     private var generation: UInt64 = 0
-    private var routeActive = false
+    private var route = AudioPipe.Route.inactive
+    private var siriGesture: PhysicalVoiceGesture?
+    var usesMacMicOnly: Bool { owner == .siriRemote }
+    #if VR_DEV_VOICE
+    // A Fn hold started by the A2540 microphone must not be adopted as a
+    // keyboard recording and open the preferred X6/Chromecast transport.
+    private(set) var a2540Claimed = false
+    private var waitingForIMEStop = false
+    private var directMixReserved = false
+    private var a2540Busy: Bool { a2540Claimed || waitingForIMEStop || directMixReserved }
+
+    // Continuous Skydive input owns the virtual output even between holds.
+    // A Doubao snapshot cannot silently route BLE audio to that receiver.
+    func reserveDirectMix() -> Bool {
+        guard !a2540Busy, claimA2540(direct: true) else { return false }
+        directMixReserved = true
+        a2540Claimed = false
+        return true
+    }
+
+    func endDirectMix() {
+        guard directMixReserved else { return }
+        directMixReserved = false
+        waitingForIMEStop = doubaoState.snapshotNow().isRecording
+    }
+
+    func claimA2540(direct: Bool = false) -> Bool {
+        guard !a2540Claimed, !waitingForIMEStop, direct || !directMixReserved,
+              phase == .closed, route == .inactive,
+              siriGesture == nil, streamingRemotes.isEmpty, openRequestedRemote == nil,
+              physicalVoiceGestures.isEmpty else { return false }
+        let snapshot = doubaoState.snapshotNow()
+        guard direct ? !snapshot.isRecording : snapshot.state == .inactive else { return false }
+        a2540Claimed = true
+        return true
+    }
+
+    func releaseA2540() {
+        guard a2540Claimed else { return }
+        a2540Claimed = false
+        waitingForIMEStop = doubaoState.snapshotNow().isRecording
+    }
+    #endif
     private var sessionRemote: VoiceRemoteID?
     private var streamingRemotes = Set<VoiceRemoteID>()
     private var openRequestedRemote: VoiceRemoteID?
@@ -92,14 +135,14 @@ final class X6SessionCoordinator {
 
     init(
         doubaoState: any DoubaoAudioStateProviding,
-        setRemoteRouteActive: @escaping (Bool) -> Void = {
-            AudioPipe.shared.setRemoteActive($0)
+        setRoute: @escaping (AudioPipe.Route) -> Void = {
+            AudioPipe.shared.setRoute($0)
         },
         triggerTap: @escaping () -> Void = { Key.triggerTap() },
         now: @escaping () -> Date = Date.init
     ) {
         self.doubaoState = doubaoState
-        self.setRemoteRouteActive = setRemoteRouteActive
+        self.setRoute = setRoute
         self.triggerTap = triggerTap
         self.now = now
     }
@@ -128,6 +171,14 @@ final class X6SessionCoordinator {
         reason: UInt8,
         supportsPhysicalHoldGesture: Bool = false
     ) {
+        #if VR_DEV_VOICE
+        if a2540Busy { return }
+        #endif
+        guard !usesMacMicOnly else {
+            // An old MIC_OPEN acknowledgement must not take over Siri audio.
+            closeAllRemoteTransports()
+            return
+        }
         let snapshot = doubaoState.snapshotNow()
         let inserted = streamingRemotes.insert(remote).inserted
         if openRequestedRemote == remote {
@@ -231,6 +282,9 @@ final class X6SessionCoordinator {
     }
 
     func remoteAudioStopped(remote: VoiceRemoteID, reason: UInt8) {
+        #if VR_DEV_VOICE
+        if a2540Busy { return }
+        #endif
         streamingRemotes.remove(remote)
         if openRequestedRemote == remote {
             openRequestedRemote = nil
@@ -350,11 +404,60 @@ final class X6SessionCoordinator {
         closeRecognitionFromRemote(reason: "HID LONG release")
     }
 
+    // MARK: - Siri Remote (HID trigger, no ATVV transport)
+
+    func siriButtonChanged(isDown: Bool, macInputEnabled: Bool) {
+        #if VR_DEV_VOICE
+        if a2540Busy { return }
+        #endif
+        if isDown {
+            guard siriGesture == nil, phase != .closing else { return }
+            // The synchronous snapshot can lead the CoreAudio notification.
+            // A tap on an already recording session should stop it without
+            // requesting a preferred ATVV transport in the meantime.
+            if phase == .closed, doubaoState.snapshotNow().isRecording {
+                phase = .open
+                owner = .keyboard
+            }
+            let wasOpen = phase != .closed
+            if !wasOpen {
+                guard macInputEnabled else {
+                    print("[SIRI-HID] Mac input is muted, skipping voice start")
+                    return
+                }
+                beginOpeningWithoutRemote(owner: .siriRemote)
+            }
+            siriGesture = PhysicalVoiceGesture(
+                beganAt: now(), recognitionWasOpen: wasOpen, generation: generation
+            )
+            return
+        }
+
+        guard let gesture = siriGesture else { return }
+        siriGesture = nil
+        guard gesture.generation == generation,
+              gesture.recognitionWasOpen || now().timeIntervalSince(gesture.beganAt) >= Self.remoteHoldThreshold
+        else { return }
+        closeRecognitionFromRemote(reason: "Siri release")
+    }
+
+    func cancelSiriSession() {
+        siriGesture = nil
+        guard usesMacMicOnly else { return }
+        closeRecognitionFromRemote(reason: "Siri cancelled")
+        routeCloseWorkItem?.cancel()
+        routeCloseWorkItem = nil
+        if route != .inactive { closeRouteAndTransports() }
+    }
+
     // MARK: - Physical keyboard trigger
 
     /// Called before the real physical trigger reaches Doubao. It updates the
     /// remote transport only; it never synthesizes a second keyboard event.
     func triggerDownObserved(isSynthetic: Bool) {
+        #if VR_DEV_VOICE
+        if a2540Busy { return }
+        #endif
         guard !isSynthetic else { return }
         let snapshot = doubaoState.snapshotNow()
         let shouldOpen: Bool
@@ -394,6 +497,9 @@ final class X6SessionCoordinator {
     }
 
     func triggerUpObserved(isSynthetic: Bool) {
+        #if VR_DEV_VOICE
+        if a2540Busy { return }
+        #endif
         guard !isSynthetic else { return }
         print(
             "[TRIGGER] UP source=keyboard phase=\(phase.rawValue) " +
@@ -406,6 +512,7 @@ final class X6SessionCoordinator {
     // MARK: - Lifecycle / manual control
 
     func forceClose() {
+        siriGesture = nil
         generation &+= 1
         cancelScheduledWork()
         phase = .closed
@@ -426,6 +533,13 @@ final class X6SessionCoordinator {
     private func handleDoubaoSnapshot(
         _ snapshot: DoubaoAudioStateMonitor.Snapshot
     ) {
+        #if VR_DEV_VOICE
+        if a2540Busy {
+            if !snapshot.isRecording { waitingForIMEStop = false }
+            publish(snapshot.isRecording ? "A2540 听写中" : "A2540 已停录")
+            return
+        }
+        #endif
         switch snapshot.state {
         case .active:
             switch phase {
@@ -470,7 +584,7 @@ final class X6SessionCoordinator {
             case .open, .closing:
                 finalizeClosed(reason: "Doubao inactive")
             case .closed:
-                if routeActive || !streamingRemotes.isEmpty {
+                if route != .inactive || !streamingRemotes.isEmpty {
                     closeRouteAndTransports()
                 }
             }
@@ -509,15 +623,16 @@ final class X6SessionCoordinator {
 
     // MARK: - State transitions
 
-    private func beginOpeningWithoutRemote() {
+    private func beginOpeningWithoutRemote(owner: Owner = .keyboard) {
         generation &+= 1
         cancelScheduledWork()
         phase = .opening
-        owner = .keyboard
+        self.owner = owner
         sessionRemote = nil
         activateRemoteRoute()
+        if usesMacMicOnly { triggerTap() }
         scheduleStartVerification(for: generation)
-        publish("豆包正在启动 · 等待遥控器")
+        publish(usesMacMicOnly ? "豆包正在启动 · Mac 麦克风" : "豆包正在启动 · 等待遥控器")
     }
 
     private func beginOpening(
@@ -572,7 +687,8 @@ final class X6SessionCoordinator {
         generation &+= 1
         cancelScheduledWork()
         phase = .closing
-        owner = .none
+        // Preserve the Mac-only policy through closing and verification.
+        if !usesMacMicOnly { owner = .none }
         openRequestedRemote = nil
         if sendTrigger {
             triggerTap()
@@ -587,6 +703,7 @@ final class X6SessionCoordinator {
     }
 
     private func finalizeClosed(reason: String) {
+        siriGesture = nil
         generation &+= 1
         cancelScheduledWork()
         phase = .closed
@@ -764,6 +881,13 @@ final class X6SessionCoordinator {
             if snapshot.isRecording {
                 // The requested close did not become observable. Follow the
                 // real CoreAudio state without synthesizing another trigger.
+                if self.usesMacMicOnly {
+                    // Never re-enable Mac capture after a stop or disconnect
+                    // just because the input method still reports active.
+                    self.finalizeClosed(reason: "Siri stopped, Doubao still active")
+                    self.publish("豆包仍在录音 · 请再次关闭")
+                    return
+                }
                 self.phase = .open
                 self.owner = .keyboard
                 self.sessionRemote = self.preferredRemoteProvider?()
@@ -802,9 +926,10 @@ final class X6SessionCoordinator {
     private func activateRemoteRoute() {
         routeCloseWorkItem?.cancel()
         routeCloseWorkItem = nil
-        guard !routeActive else { return }
-        routeActive = true
-        setRemoteRouteActive(true)
+        let desired: AudioPipe.Route = usesMacMicOnly ? .macOnly : .mixed
+        guard route != desired else { return }
+        route = desired
+        setRoute(desired)
         print(
             "[VOICE-SESSION] audio route ON phase=\(phase.rawValue) " +
             "owner=\(owner.rawValue)"
@@ -836,8 +961,8 @@ final class X6SessionCoordinator {
     private func closeRouteAndTransports() {
         let hadTransport =
             !streamingRemotes.isEmpty || openRequestedRemote != nil
-        routeActive = false
-        setRemoteRouteActive(false)
+        route = .inactive
+        setRoute(.inactive)
         if hadTransport {
             closeAllRemoteTransports()
         }

@@ -5,14 +5,14 @@
 // 3. A physical Mac Option key controls the same remote microphone session
 //
 // macOS-only. Requires:
-//   * X6-Remote or Chromecast Remote paired in System Settings → Bluetooth
+//   * X6, Chromecast or Siri Remote (A2540) paired in System Settings → Bluetooth
 //   * Accessibility permission (System Settings → Privacy & Security →
 //     Accessibility) for Option observation and Search suppression
 //   * vRemoteDriver.driver installed and visible as vRemoteDr 2ch in
 //     System Settings → Sound → Input/Output
 //   * Doubao IME configured for Option-as-voice-mode trigger
 //
-// Run:   swift run
+// Run the development app via Start-vRemoter-Dev.command for app-scoped permissions.
 // Quit:  menu bar icon → 退出, or Ctrl+C
 
 import AppKit
@@ -32,18 +32,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recordingSizeItem: NSMenuItem!
     private var languageItems: [AppLanguage: NSMenuItem] = [:]
 
-    private var x6HIDConnected = false
-    private var x6BLEConnected = false
-    private var x6RemoteStreaming = false
-    private var chromecastHIDConnected = false
-    private var chromecastBLEConnected = false
-    private var chromecastRemoteStreaming = false
-    private var remoteStreaming = false
+    private var connections = RemoteConnections()
 
     private var lastVoiceRemote: VoiceRemoteID?
 
     private let x6 = X6HIDBridge()
     private let chromecastHID = ChromecastRemoteHIDBridge()
+    private let siriHID = SiriRemoteHIDBridge()
     private let x6SearchSuppressor = X6SearchSuppressor()
     private let doubaoAudioState = DoubaoAudioStateMonitor()
     private lazy var x6Session = X6SessionCoordinator(
@@ -73,9 +68,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keep one continuous diagnostic history while X6 is being tuned.
         // Log.swift rotates at 5 MB; only the explicit menu action clears it.
         Log.setEnabled(true)
-        let appVersion = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleShortVersionString"
-        ) as? String ?? "development"
+        #if DEBUG
+        let appVersion = BuildVersion.label
+        print("[PERMISSIONS] pid=\(ProcessInfo.processInfo.processIdentifier) bundle=\(Bundle.main.bundleIdentifier ?? "unbundled") path=\(Bundle.main.bundlePath)")
+        if Bundle.main.bundleIdentifier == nil {
+            print("[PERMISSIONS] 未打包的进程可能沿用终端权限。请通过 Start-vRemoter-Dev.command 打开 vRemote Dev.app。")
+        }
+        #else
+        let appVersion = BuildVersion.current
+        #endif
         print("[APP] ===== vRemoter \(appVersion) started =====")
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -143,7 +144,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // X6 HID observation and ATVV audio are independent connections.
         x6.onConnectionChanged = { [weak self] connected in
-            self?.x6HIDConnected = connected
+            self?.connections.x6.hid = connected
             AppAnalytics.signal(
                 connected ? "Remote.HID.connected" : "Remote.HID.disconnected"
             )
@@ -168,21 +169,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.x6Session.triggerUpObserved(isSynthetic: synthetic)
         }
         x6BLE.onConnectionChanged = { [weak self] connected in
-            self?.x6BLEConnected = connected
+            self?.connections.x6.ble = connected
             AppAnalytics.signal(
                 connected ? "Remote.BLE.connected" : "Remote.BLE.disconnected"
             )
             if !connected {
-                self?.x6RemoteStreaming = false
+                self?.connections.x6.streaming = false
                 self?.x6Session.remoteDisconnected(.x6)
             }
-            self?.refreshCombinedStreaming()
+            self?.updateStatus()
+        }
+        x6BLE.onVoiceReadinessChanged = { [weak self] ready in
+            self?.connections.x6.voiceReady = ready
             self?.updateStatus()
         }
         x6BLE.onStreamingChanged = { [weak self] streaming, _ in
-            self?.x6RemoteStreaming = streaming
+            self?.connections.x6.streaming = streaming
             AppAnalytics.signal(streaming ? "Voice.started" : "Voice.stopped")
-            self?.refreshCombinedStreaming()
             self?.updateStatus()
         }
         x6BLE.onAudioStarted = { [weak self] reason, _ in
@@ -206,7 +209,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.debugWindow.updateRemoteLevel(db)
         }
         chromecastHID.onConnectionChanged = { [weak self] connected in
-            self?.chromecastHIDConnected = connected
+            self?.connections.chromecast.hid = connected
             AppAnalytics.signal(
                 connected
                     ? "Remote.Chromecast.HID.connected"
@@ -215,27 +218,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateStatus()
         }
         chromecastBLE.onConnectionChanged = { [weak self] connected in
-            self?.chromecastBLEConnected = connected
+            self?.connections.chromecast.ble = connected
             AppAnalytics.signal(
                 connected
                     ? "Remote.Chromecast.BLE.connected"
                     : "Remote.Chromecast.BLE.disconnected"
             )
             if !connected {
-                self?.chromecastRemoteStreaming = false
+                self?.connections.chromecast.streaming = false
                 self?.x6Session.remoteDisconnected(.chromecast)
             }
-            self?.refreshCombinedStreaming()
+            self?.updateStatus()
+        }
+        chromecastBLE.onVoiceReadinessChanged = { [weak self] ready in
+            self?.connections.chromecast.voiceReady = ready
             self?.updateStatus()
         }
         chromecastBLE.onStreamingChanged = { [weak self] streaming, _ in
-            self?.chromecastRemoteStreaming = streaming
+            self?.connections.chromecast.streaming = streaming
             AppAnalytics.signal(
                 streaming
                     ? "Voice.Chromecast.started"
                     : "Voice.Chromecast.stopped"
             )
-            self?.refreshCombinedStreaming()
             self?.updateStatus()
         }
         chromecastBLE.onAudioStarted = { [weak self] reason, _ in
@@ -261,6 +266,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chromecastBLE.onLevel = { [weak self] db, _ in
             guard AudioPipe.shared.isRemoteInputEnabled else { return }
             self?.debugWindow.updateRemoteLevel(db)
+        }
+        siriHID.onConnectionChanged = { [weak self] state in
+            self?.connections.siriRemote = state
+            self?.updateStatus()
+        }
+        siriHID.onVoiceChanged = { [weak self] isDown in
+            self?.x6Session.siriButtonChanged(
+                isDown: isDown, macInputEnabled: AudioPipe.shared.isMacInputEnabled
+            )
+        }
+        siriHID.onVoiceCancelled = { [weak self] in
+            self?.x6Session.cancelSiriSession()
         }
         x6Session.preferredRemoteProvider = { [weak self] in
             self?.preferredVoiceRemote()
@@ -289,6 +306,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         x6BLE.start()
         chromecastHID.start()
         chromecastBLE.start()
+        #if VR_DEV_MOUSE
+        SiriRemoteMouse.shared.bridge = siriHID
+        #if VR_DEV_VOICE
+        SiriRemoteVoice.shared.bridge = siriHID
+        SiriRemoteVoice.shared.coordinator = x6Session
+        SiriRemoteVoice.shared.mixerInFront = { [weak self] in self?.debugWindow.siriMixerInFront == true }
+        SiriRemoteVoice.shared.onActivityChanged = { [weak self] in self?.updateStatus() }
+        #endif
+        #endif
+        siriHID.start()
 
         // Start the loopback engine eagerly so device binding is verified
         // before the first BLE audio packet arrives.
@@ -480,49 +507,71 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatus() {
-        let anyHID = x6HIDConnected || chromecastHIDConnected
-        let anyBLE = x6BLEConnected || chromecastBLEConnected
         let doubaoSnapshot = doubaoAudioState.snapshotNow()
+        #if VR_DEV_VOICE
+        let voice = SiriRemoteVoice.shared
+        let remoteMic = voice.sending
+        let direct = voice.useSkydive
+        connections.siriMixerActive = remoteMic
+        #else
+        let remoteMic = false
+        let direct = false
+        #endif
+        connections.siriRecording = remoteMic || (x6Session.usesMacMicOnly && doubaoSnapshot.isRecording)
         let doubaoUsesVRemote = doubaoSnapshot.inputDeviceNames.contains("vRemoteDr 2ch")
         let statusText: String
-        if doubaoSnapshot.isRecording && !doubaoUsesVRemote {
+        if remoteMic && direct {
+            statusText = L10n.text("A2540 · Skydive 送音中", "A2540 · Sending to Skydive")
+        } else if doubaoSnapshot.isRecording && !doubaoUsesVRemote {
             statusText = L10n.text("豆包输入设备错误", "Incorrect Doubao input")
-        } else if remoteStreaming {
+        } else if remoteMic && connections.siriRecording {
+            statusText = L10n.text("A2540 · 遥控器听写中", "A2540 · Dictating")
+        } else if connections.siriRecording {
+            statusText = L10n.text("Siri Remote · Mac 麦克风录音中", "Siri Remote · Recording via Mac mic")
+        } else if connections.streaming {
             statusText = L10n.text("遥控器录音中", "Remote recording")
-        } else if anyHID && anyBLE {
-            statusText = L10n.text("已就绪", "Ready")
-        } else if anyHID || anyBLE {
-            statusText = L10n.text("正在连接语音服务", "Connecting voice service")
+        } else if let selected = debugWindow.preferredDevice {
+            statusText = connections.connectionLabel(for: selected, macEnabled: AudioPipe.shared.isMacInputEnabled)
         } else {
-            statusText = L10n.text("等待遥控器", "Waiting for remote")
+            statusText = connections.status.label
         }
         statusItem.button?.toolTip = "vRemoter · \(statusText)"
         headerLabel.title = L10n.text("状态 · \(statusText)", "Status · \(statusText)")
         debugWindow.update(
             status: statusText,
-            hidConnected: anyHID,
-            bleConnected: anyBLE,
-            remoteStreaming: remoteStreaming,
+            connections: connections,
             macInputEnabled: AudioPipe.shared.isMacInputEnabled,
             remoteInputEnabled: AudioPipe.shared.isRemoteInputEnabled,
             doubaoIsRecording: doubaoSnapshot.isRecording,
             doubaoInput: doubaoSnapshot.deviceSummary,
             driverAvailable: AudioPipe.shared.isOutputDeviceAvailable,
-            x6Connected: x6HIDConnected || x6BLEConnected,
-            chromecastConnected: chromecastHIDConnected || chromecastBLEConnected,
             macLevelDB: nil,
             remoteLevelDB: nil
         )
     }
 
     private func wireDebugWindow() {
+        debugWindow.onSelectionChanged = { [weak self] in self?.updateStatus() }
+        debugWindow.onInputPermissionsChanged = { [weak self] access in
+            print("[PERMISSIONS] accessibility=\(access.accessibility) post=\(access.post) listen=\(access.listen)")
+            // The first start may have preceded the user's permission grant.
+            if access.accessibility {
+                self?.x6SearchSuppressor.start()
+            } else {
+                self?.x6SearchSuppressor.stop()
+            }
+        }
         debugWindow.onStopMicrophone = { [weak self] in
+            #if VR_DEV_VOICE
+            if SiriRemoteVoice.shared.running { SiriRemoteVoice.shared.stop(); return }
+            #endif
             self?.stopMicrophoneNow()
         }
         debugWindow.onRestartApp = { [weak self] in
             self?.restartAppNow()
         }
         debugWindow.onMacInputEnabledChanged = { [weak self] enabled in
+            if !enabled { self?.x6Session.cancelSiriSession() }
             let audio = AudioPipe.shared
             audio.setInputEnabled(
                 mac: enabled,
@@ -540,7 +589,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.x6BLE.closeMicrophone(force: true)
                 self?.chromecastBLE.closeMicrophone(force: true)
                 self?.debugWindow.updateRemoteLevel(-120)
-            } else if self?.doubaoAudioState.snapshotNow().isRecording == true {
+            } else if self?.x6Session.usesMacMicOnly == false,
+                      self?.doubaoAudioState.snapshotNow().isRecording == true {
                 self?.openPreferredRemoteMicrophone()
             }
             self?.updateStatus()
@@ -554,6 +604,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.x6.setRemappingEnabled(enabled)
             case .chromecast:
                 self?.chromecastHID.setRemappingEnabled(enabled)
+            case .siriRemote2:
+                self?.siriHID.setRemappingEnabled(enabled)
             }
         }
     }
@@ -593,10 +645,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func stopMicrophoneNow() {
+        if x6Session.usesMacMicOnly {
+            x6Session.cancelSiriSession()
+            return
+        }
         x6Session.forceClose()
         x6BLE.closeMicrophone(force: true)
         chromecastBLE.closeMicrophone(force: true)
-        AudioPipe.shared.setRemoteActive(false)
+        AudioPipe.shared.setRoute(.inactive)
         updateStatus()
     }
 
@@ -623,23 +679,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refreshCombinedStreaming() {
-        remoteStreaming = x6RemoteStreaming || chromecastRemoteStreaming
-    }
-
     private func preferredVoiceRemote() -> VoiceRemoteID? {
         if let lastVoiceRemote {
             switch lastVoiceRemote {
-            case .x6 where x6BLEConnected:
+            case .x6 where connections.x6.ble:
                 return .x6
-            case .chromecast where chromecastBLEConnected:
+            case .chromecast where connections.chromecast.ble:
                 return .chromecast
             default:
                 break
             }
         }
-        if x6BLEConnected { return .x6 }
-        if chromecastBLEConnected { return .chromecast }
+        if connections.x6.ble { return .x6 }
+        if connections.chromecast.ble { return .chromecast }
         return nil
     }
 
@@ -649,10 +701,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ) -> RemoteMicrophoneOpenResult {
         switch remote {
         case .x6:
-            guard x6BLEConnected else { return .unavailable }
+            guard connections.x6.ble else { return .unavailable }
             return x6BLE.openMicrophone(bypassDebounce: bypassDebounce)
         case .chromecast:
-            guard chromecastBLEConnected else { return .unavailable }
+            guard connections.chromecast.ble else { return .unavailable }
             return chromecastBLE.openMicrophone(
                 bypassDebounce: bypassDebounce
             )
@@ -743,8 +795,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        #if VR_DEV_MOUSE
+        #if VR_DEV_VOICE
+        SiriRemoteVoice.shared.stop()
+        #endif
+        SiriRemoteMouse.shared.stop()
+        #endif
         x6.stop()
         chromecastHID.stop()
+        siriHID.stop()
+        Key.finishTriggerTap()
         x6SearchSuppressor.stop()
         x6Session.stop()
         x6BLE.stop()
@@ -758,8 +818,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Entry
 
 #if DEBUG
+// Invoke via LaunchServices on the packaged app to test the same responsible
+// identity as the UI. Exit before preferences, HID, audio or event taps start.
+if CommandLine.arguments.contains("--permission-check") {
+    let permissions = InputPermissions.current()
+    Swift.print("dev=\(BuildVersion.label) pid=\(ProcessInfo.processInfo.processIdentifier)")
+    Swift.print("bundle=\(Bundle.main.bundleIdentifier ?? "unbundled") path=\(Bundle.main.bundlePath)")
+    Swift.print("accessibility=\(permissions.accessibility) post=\(permissions.post) listen=\(permissions.listen)")
+    exit(EXIT_SUCCESS)
+}
+if CommandLine.arguments.contains("--siri-remote-check") {
+    exit(SiriRemoteHIDBridge.checkButtons() ? EXIT_SUCCESS : EXIT_FAILURE)
+}
 if CommandLine.arguments.contains("--voice-session-self-test") {
     exit(VoiceSessionSelfTest.run() ? EXIT_SUCCESS : EXIT_FAILURE)
+}
+if Bundle.main.bundleIdentifier == "local.simaqingfeng.vRemote.dev",
+   let old = UserDefaults.standard.persistentDomain(forName: "vRemote") {
+    AppStorage.migrateDevPreferences(old, to: .standard)
 }
 #endif
 

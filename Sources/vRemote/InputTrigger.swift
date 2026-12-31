@@ -58,16 +58,30 @@ enum Key {
         post(trigger: trigger, keyDown: false)
     }
 
+    private static var pendingRelease: DispatchWorkItem?
+
     /// A deliberate short modifier click for Doubao's toggle mode.
     static func triggerTap(
         _ trigger: InputTriggerKey = AppStorage.inputTriggerKey,
         completion: (() -> Void)? = nil
     ) {
+        finishTriggerTap()
         triggerDown(trigger)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+        let release = DispatchWorkItem {
+            pendingRelease = nil
             triggerUp(trigger)
             completion?()
         }
+        pendingRelease = release
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: release)
+    }
+
+    // A disconnect can send a final toggle during applicationWillTerminate,
+    // when the main queue won't run another delayed release.
+    static func finishTriggerTap() {
+        guard let release = pendingRelease else { return }
+        release.perform()
+        release.cancel()
     }
 
     private static func post(trigger: InputTriggerKey, keyDown: Bool) {

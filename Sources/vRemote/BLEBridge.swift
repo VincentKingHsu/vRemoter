@@ -41,6 +41,14 @@ final class BLEBridge: NSObject {
     var onMicrophoneOpenFailed: ((UInt16 /* code */) -> Void)?
     /// Called when the device connection state changes.
     var onConnectionChanged: ((Bool) -> Void)?
+    var onVoiceReadinessChanged: ((Bool) -> Void)?
+    private var voice = ATVVReadiness() {
+        didSet {
+            guard voice.ready != oldValue.ready else { return }
+            print("[\(logTag)] ATVV ready=\(voice.ready)")
+            onVoiceReadinessChanged?(voice.ready)
+        }
+    }
     /// Audio level meter update; arg is dBFS in [-60, 0].
     var onLevel: ((Double, Int /* peak */) -> Void)?
 
@@ -107,6 +115,7 @@ final class BLEBridge: NSObject {
 
     func stop() {
         isStarted = false
+        voice = ATVVReadiness()
         closeTimeoutWorkItem?.cancel()
         closeTimeoutWorkItem = nil
         stopKeepAliveTimer()
@@ -408,6 +417,7 @@ final class BLEBridge: NSObject {
 extension BLEBridge: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard isStarted else { return }
+        if central.state != .poweredOn { voice = ATVVReadiness() }
         switch central.state {
         case .poweredOn:
             print("[\(logTag)] 蓝牙已就绪")
@@ -440,6 +450,7 @@ extension BLEBridge: CBCentralManagerDelegate {
         connectTimeout?.cancel()
         connectTimeout = nil
         connectedPeripheralID = peripheral.identifier
+        voice = ATVVReadiness()
         hasResetSessionForConnection = false
         print("[\(logTag)] 已连接")
         onConnectionChanged?(true)
@@ -452,6 +463,7 @@ extension BLEBridge: CBCentralManagerDelegate {
         connectTimeout?.cancel()
         connectTimeout = nil
         connectedPeripheralID = nil
+        voice = ATVVReadiness()
         print("[\(logTag)] 连接失败: \(error?.localizedDescription ?? "unknown")")
         onConnectionChanged?(false)
         beginScan()
@@ -465,6 +477,7 @@ extension BLEBridge: CBCentralManagerDelegate {
         closeTimeoutWorkItem?.cancel()
         closeTimeoutWorkItem = nil
         connectedPeripheralID = nil
+        voice = ATVVReadiness()
         print("[\(logTag)] 断开: \(error?.localizedDescription ?? "ok")")
         onConnectionChanged?(false)
         finishAudioStreamLocally(reason: 0xFC)
@@ -504,7 +517,7 @@ extension BLEBridge: CBPeripheralDelegate {
             case Self.audioUUID:
                 audioChar = c
                 peripheral.setNotifyValue(true, for: c)
-                print("[\(logTag)]   → audio subscribed; isNotifying=\(c.isNotifying)")
+                print("[\(logTag)]   → audio subscription requested")
                 if isATVV { atvvCharsComplete = true }
             case Self.commandUUID:
                 commandChar = c
@@ -521,7 +534,7 @@ extension BLEBridge: CBPeripheralDelegate {
             case Self.controlUUID:
                 controlChar = c
                 peripheral.setNotifyValue(true, for: c)
-                print("[\(logTag)]   → control subscribed; isNotifying=\(c.isNotifying)")
+                print("[\(logTag)]   → control subscription requested")
                 if isATVV { atvvCharsComplete = true }
             default:
                 // Auto-subscribe to any notify-capable characteristic on this
@@ -551,6 +564,24 @@ extension BLEBridge: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral,
+                    didUpdateNotificationStateFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        guard isStarted, peripheral === self.peripheral,
+              connectedPeripheralID == peripheral.identifier else { return }
+        let subscribed = error == nil && characteristic.isNotifying
+        if characteristic === audioChar {
+            voice.audioSubscribed = subscribed
+        } else if characteristic === controlChar {
+            voice.controlSubscribed = subscribed
+        } else {
+            return
+        }
+        if let error {
+            print("[\(logTag)] ATVV notify \(characteristic.uuid) failed: \(error.localizedDescription)")
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         if let error {
@@ -559,6 +590,13 @@ extension BLEBridge: CBPeripheralDelegate {
         }
         guard let data = characteristic.value else { return }
         let len = data.count
+        // These ATVV characteristics are notify-only. A delivered notification
+        // also confirms an existing subscription when reconnecting.
+        if !voice.ready, len > 0, isStarted, peripheral === self.peripheral,
+           connectedPeripheralID == peripheral.identifier {
+            if characteristic === audioChar { voice.audioSubscribed = true }
+            if characteristic === controlChar { voice.controlSubscribed = true }
+        }
         switch characteristic.uuid {
         case Self.controlUUID:
             handleControl(data)
@@ -588,6 +626,7 @@ extension BLEBridge: CBPeripheralDelegate {
         case .capabilities(let caps):
             do {
                 try protocolHandler.acceptCapabilities(caps)
+                voice.capabilitiesAccepted = true
                 print(
                     "[\(logTag)] caps ok v\(caps.version) " +
                     "codec=\(protocolHandler.codec!) " +
@@ -682,6 +721,7 @@ extension BLEBridge: CBPeripheralDelegate {
                 if let caps = ATVVProtocol.parseCapabilities(data) {
                     do {
                         try protocolHandler.acceptCapabilities(caps)
+                        voice.capabilitiesAccepted = true
                         print(
                             "[\(logTag)] caps (fallback) v\(caps.version) " +
                             "codec=\(protocolHandler.codec!) " +
@@ -711,7 +751,8 @@ extension BLEBridge: CBPeripheralDelegate {
     }
 
     private func handleAudio(_ data: Data) {
-        guard isStreaming, let frame = protocolHandler.decodeAudio(data) else { return }
+        guard isStreaming, let codec = protocolHandler.codec,
+              let frame = protocolHandler.decodeAudio(data) else { return }
         if frame.samples.isEmpty { return }
         let framePeak = frame.samples.reduce(into: 0) {
             $0 = max($0, abs(Int($1)))
@@ -748,7 +789,7 @@ extension BLEBridge: CBPeripheralDelegate {
             w.appendRawBytes(data)
         }
 
-        AudioPipe.shared.feed(samples: frame.samples)
+        AudioPipe.shared.feed(samples: frame.samples, inputSampleRate: Double(codec.sampleRate))
         let needsLevel = onLevel != nil || Self.diagnosticsEnabled
         if needsLevel {
             levelSumSq += frame.samples.reduce(into: 0) {

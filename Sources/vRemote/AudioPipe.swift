@@ -13,18 +13,21 @@ import AudioToolbox
 import CoreAudio
 import CoreMedia
 import Foundation
+#if VR_DEV_VOICE
+import A2540Voice
+#endif
 
 final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let shared = AudioPipe()
+
+    enum Route {
+        case inactive, mixed, macOnly
+    }
 
     private enum InputSource {
         case mac
         case remote
     }
-
-    private static let targetDeviceName = "vRemoteDr 2ch"
-    private static let outputSampleRate: Double = 48_000
-    private static let outputChannels: AVAudioChannelCount = 2
 
     // X6's decoded ATVV samples are much quieter than CoreAudio microphone
     // samples. This +20 dB calibration is inherited from the proven V1 path;
@@ -36,9 +39,9 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     // meet in the same render window. This first experimental value is shown
     // in logs and can be tuned from real recordings later.
     private static let macAlignmentDelaySeconds = 0.12
-    private static let macAlignmentDelayFrames = Int(
-        outputSampleRate * macAlignmentDelaySeconds
-    )
+    private var macAlignmentDelayFrames: Int {
+        acceptsRemote ? Int((outputDevice?.sampleRate ?? 0) * Self.macAlignmentDelaySeconds) : 0
+    }
 
     private let captureSession = AVCaptureSession()
     private let captureQueue = DispatchQueue(
@@ -47,16 +50,80 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     )
 
     private let stateLock = NSLock()
-    private var mixActive = false
+    private var route = Route.inactive
+    private var mixActive: Bool { route != .inactive }
+    private var acceptsRemote: Bool { route == .mixed && remoteInputEnabled }
     private var macInputEnabled = AppStorage.macInputEnabled
     private var remoteInputEnabled = AppStorage.remoteInputEnabled
-    private var outputDeviceID: AudioDeviceID?
+    private var outputDevice: VRemoteAudioDevice?
     private var outputIOProcID: AudioDeviceIOProcID?
+    private var outputTimer: Timer?
+    private var renderedSinceCheck = false
+    private var missedRenderChecks = 0
+    private(set) var isOutputDeviceAvailable = false
+
+    #if VR_DEV_VOICE
+    // The engine is owned on the main thread. Detaching under the render
+    // lock guarantees that its storage survives the final HAL callback.
+    private var siriFeed: UnsafeMutableRawPointer?
+    private var siriMacPhase: Double = 0
+    // The A2540 mixer is opt-in. It must not overwrite either ATVV switch.
+    func setSiriCapture(_ enabled: Bool) {
+        stateLock.lock()
+        let change = siriCapture != enabled && !macInputEnabled
+        siriCapture = enabled
+        stateLock.unlock()
+        if change { setMacCaptureEnabled(enabled) }
+    }
+    var siriOutputID: AudioDeviceID? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isOutputDeviceAvailable, outputDevice?.sampleRate == 48000, !mixActive else { return nil }
+        return outputDevice?.id
+    }
+
+    func bindSiriFeed(_ value: UnsafeMutableRawPointer?) {
+        stateLock.lock()
+        siriFeed = value
+        siriMacPhase = 0
+        stateLock.unlock()
+    }
+
+    func resetSiriTake(_ input: VRVoiceEngine, fd: Int32) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return siriFeed == input.feed && input.resetForNextInput(fd)
+    }
+
+    private func sendSiriMac(_ samples: [Float], rate: Double) {
+        guard !samples.isEmpty, rate.isFinite, rate > 0 else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard siriCapture, !mixActive, let siriFeed, VRVoiceMacActive(siriFeed),
+              outputDevice?.sampleRate == 48000 else { siriMacPhase = 0; return }
+        let ratio = 48000 / rate
+        let exact = Double(samples.count) * ratio - siriMacPhase
+        let frames = Int(ceil(exact))
+        let converted = Self.resample(samples, ratio: ratio, phase: siriMacPhase, outputCount: frames)
+        siriMacPhase = Double(frames) - exact
+        converted.withUnsafeBufferPointer {
+            if let p = $0.baseAddress { VRVoicePushMac(siriFeed, p, UInt32($0.count)) }
+        }
+    }
+    #endif
+    private var siriCapture = false
+    private var needsCapture: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return macInputEnabled || siriCapture
+    }
 
     private var pendingMac: [Float] = []
     private var pendingMacIndex = 0
     private var pendingRemote: [Float] = []
     private var pendingRemoteIndex = 0
+    private var macPhase: Double = 0
+    private var remotePhase: Double = 0
 
     private var scheduledMacBuffers = 0
     private var scheduledRemoteBuffers = 0
@@ -72,16 +139,29 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private var macLevelAt = Date.distantPast
     private var captureConfigured = false
 
+    #if AUDIO_PIPE_TEST
+    // The standalone mixer test never creates an IOProc or opens a microphone.
+    init(offlineRate: Double) {
+        outputDevice = VRemoteAudioDevice(id: 1, sampleRate: offlineRate)
+        super.init()
+    }
+
+    func injectMac(_ samples: [Float], rate: Double) {
+        schedule(monoSamples: samples, sampleRate: rate, source: .mac)
+    }
+
+    func renderOffline(_ data: UnsafeMutablePointer<AudioBufferList>) { render(data) }
+    #endif
+
     private override init() {
         super.init()
 
-        if let deviceID = Self.findOutputDevice(named: Self.targetDeviceName) {
-            startOutputDevice(deviceID)
-        } else {
-            print(
-                "[AUDIO] ⚠️ 找不到 \(Self.targetDeviceName)，" +
-                "请确认 vRemoteDriver.driver 已安装"
-            )
+        refreshOutputDevice()
+        if outputDevice == nil {
+            print("[AUDIO] 等待 vRemoteDr 2ch 双向音频设备就绪")
+        }
+        outputTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshOutputDevice()
         }
 
         if ProcessInfo.processInfo.environment["MIA_DIAGNOSTICS"] == "1" {
@@ -96,7 +176,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 
     // MARK: - Public input API
 
-    func feed(samples: [Int16], inputSampleRate: Double = 16_000) {
+    func feed(samples: [Int16], inputSampleRate: Double) {
         guard !samples.isEmpty else { return }
         let state = inputState
         guard state.mixActive, state.remoteEnabled else { return }
@@ -111,13 +191,13 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         )
     }
 
-    /// Kept under the V1 method name so the proven X6 session state machine
-    /// remains unchanged. In vRemote, `active` means that the dual-input mix
-    /// is open; it no longer selects one microphone over another.
-    func setRemoteActive(_ active: Bool) {
+    /// A Siri Remote session bypasses BLE audio and its alignment delay
+    /// without changing either of the user's saved mixer switches.
+    func setRoute(_ newRoute: Route) {
         stateLock.lock()
-        let changed = mixActive != active
-        mixActive = active
+        let changed = route != newRoute
+        route = newRoute
+        let active = mixActive
         clearPendingBuffersLocked()
         if active, changed {
             remoteSessionScheduledBuffers = 0
@@ -127,37 +207,34 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         stateLock.unlock()
 
         guard changed else { return }
-        print(
-            active
-                ? "[AUDIO] 双麦克风混音开启 · X6 + MacBook · Mac 对齐延迟 120ms"
-                : "[AUDIO] 双麦克风混音关闭"
-        )
+        print("[AUDIO] route=\(newRoute)")
         onRouteChanged?(active)
     }
 
     func setInputEnabled(mac: Bool, remote: Bool) {
         stateLock.lock()
         let macChanged = macInputEnabled != mac
+        let changeCapture = macChanged && !siriCapture
         let remoteChanged = remoteInputEnabled != remote
         macInputEnabled = mac
         remoteInputEnabled = remote
         if !mac {
             pendingMac.removeAll(keepingCapacity: true)
             pendingMacIndex = 0
+            macPhase = 0
         }
         if !remote {
             pendingRemote.removeAll(keepingCapacity: true)
             pendingRemoteIndex = 0
+            remotePhase = 0
         }
         stateLock.unlock()
 
         AppStorage.macInputEnabled = mac
         AppStorage.remoteInputEnabled = remote
 
-        if macChanged {
-            setMacCaptureEnabled(mac)
-            if !mac { onMacLevel?(-120) }
-        }
+        if changeCapture { setMacCaptureEnabled(mac) }
+        if macChanged && !mac { onMacLevel?(-120) }
         if macChanged || remoteChanged {
             print(
                 "[AUDIO] 输入选择更新 · MacBook=\(mac ? "ON" : "OFF") " +
@@ -169,17 +246,22 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 
     var isMacInputEnabled: Bool { inputState.macEnabled }
     var isRemoteInputEnabled: Bool { inputState.remoteEnabled }
-    var isOutputDeviceAvailable: Bool { outputDeviceID != nil }
 
     func stop() {
         diagnosticsTimer?.invalidate()
         diagnosticsTimer = nil
+        outputTimer?.invalidate()
+        outputTimer = nil
+        stopOutputDevice()
+        isOutputDeviceAvailable = false
 
         if captureSession.isRunning {
             captureSession.stopRunning()
         }
+    }
 
-        if let deviceID = outputDeviceID, let ioProcID = outputIOProcID {
+    private func stopOutputDevice() {
+        if let deviceID = outputDevice?.id, let ioProcID = outputIOProcID {
             let stopStatus = AudioDeviceStop(deviceID, ioProcID)
             let destroyStatus = AudioDeviceDestroyIOProcID(deviceID, ioProcID)
             print(
@@ -188,7 +270,12 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             )
         }
         outputIOProcID = nil
-        outputDeviceID = nil
+        stateLock.lock()
+        outputDevice = nil
+        renderedSinceCheck = false
+        clearPendingBuffersLocked()
+        stateLock.unlock()
+        missedRenderChecks = 0
     }
 
     // MARK: - Built-in microphone capture
@@ -201,9 +288,9 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             print("[AUDIO] 请求 MacBook 麦克风权限…")
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
-                    if granted {
+                    if granted, self?.needsCapture == true {
                         self?.startBuiltInMicCapture()
-                    } else {
+                    } else if !granted {
                         print("[AUDIO] ⚠️ MacBook 麦克风权限被拒绝")
                     }
                 }
@@ -216,14 +303,20 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private func startBuiltInMicCapture() {
         if captureConfigured {
             captureQueue.async { [weak self] in
-                guard let self, !self.captureSession.isRunning else { return }
+                guard let self, self.needsCapture, !self.captureSession.isRunning else { return }
                 self.captureSession.startRunning()
                 print("[AUDIO] MacBook 麦克风采集已恢复")
             }
             return
         }
+        let microphone: AVCaptureDevice.DeviceType
+        if #available(macOS 14, *) {
+            microphone = .microphone
+        } else {
+            microphone = .builtInMicrophone
+        }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInMicrophone],
+            deviceTypes: [microphone],
             mediaType: .audio,
             position: .unspecified
         )
@@ -263,7 +356,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             captureConfigured = true
 
             captureQueue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.needsCapture else { return }
                 self.captureSession.startRunning()
                 print(
                     "[AUDIO] MacBook 麦克风采集已启动: " +
@@ -280,7 +373,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard isMacInputEnabled,
+        guard needsCapture,
               let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
               let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(
                 formatDescription
@@ -320,7 +413,10 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             }
         }
 
-        if Date().timeIntervalSince(macLevelAt) >= 0.1 {
+        #if VR_DEV_VOICE
+        sendSiriMac(floats, rate: streamDescription.pointee.mSampleRate)
+        #endif
+        if isMacInputEnabled && Date().timeIntervalSince(macLevelAt) >= 0.1 {
             let sumSquares = floats.reduce(0.0) { $0 + Double($1 * $1) }
             let rms = floats.isEmpty ? 0 : sqrt(sumSquares / Double(floats.count))
             let db = rms > 0 ? 20.0 * log10(rms) : -120
@@ -356,7 +452,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             return
         }
         captureQueue.async { [weak self] in
-            guard let self, self.captureSession.isRunning else { return }
+            guard let self, !self.needsCapture, self.captureSession.isRunning else { return }
             self.captureSession.stopRunning()
             print("[AUDIO] MacBook 麦克风采集已暂停")
         }
@@ -367,17 +463,30 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         sampleRate: Double,
         source: InputSource
     ) {
-        guard !monoSamples.isEmpty, sampleRate > 0 else { return }
+        guard !monoSamples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        stateLock.lock()
+        let enabled = source == .mac ? macInputEnabled : acceptsRemote
+        guard let device = outputDevice, mixActive, enabled else {
+            stateLock.unlock()
+            return
+        }
+        // Carry the fractional output frame across packets. Two 5 ms BLE
+        // packets at 44.1 kHz must produce 441 frames, not 220 + 220.
+        let ratio = device.sampleRate / sampleRate
+        let phase = source == .mac ? macPhase : remotePhase
+        let exactFrames = Double(monoSamples.count) * ratio - phase
+        let frameCount = Int(ceil(exactFrames))
+        let nextPhase = Double(frameCount) - exactFrames
+        if source == .mac { macPhase = nextPhase } else { remotePhase = nextPhase }
+        stateLock.unlock()
+        guard frameCount > 0 else { return }
         let resampled = Self.resample(
-            monoSamples,
-            from: sampleRate,
-            to: Self.outputSampleRate
+            monoSamples, ratio: ratio, phase: phase, outputCount: frameCount
         )
-        guard !resampled.isEmpty else { return }
 
         stateLock.lock()
-        let sourceEnabled = source == .mac ? macInputEnabled : remoteInputEnabled
-        guard mixActive, sourceEnabled else {
+        let sourceEnabled = source == .mac ? macInputEnabled : acceptsRemote
+        guard mixActive, sourceEnabled, device == outputDevice else {
             stateLock.unlock()
             return
         }
@@ -415,18 +524,12 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     }
 
     private static func resample(
-        _ input: [Float],
-        from inputRate: Double,
-        to outputRate: Double
+        _ input: [Float], ratio: Double, phase: Double, outputCount: Int
     ) -> [Float] {
-        if abs(inputRate - outputRate) < 1 {
-            return input
-        }
-        let ratio = outputRate / inputRate
-        let outputCount = max(1, Int((Double(input.count) * ratio).rounded(.down)))
+        if ratio == 1 && phase == 0 { return input }
         var output = [Float](repeating: 0, count: outputCount)
         for index in 0..<outputCount {
-            let position = Double(index) / ratio
+            let position = (Double(index) + phase) / ratio
             let lower = min(Int(position), input.count - 1)
             let upper = min(lower + 1, input.count - 1)
             let fraction = Float(position - Double(lower))
@@ -437,7 +540,30 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 
     // MARK: - CoreAudio direct output
 
-    private func startOutputDevice(_ deviceID: AudioDeviceID) {
+    // Main run loop. A present device alone does not establish that a client
+    // can write to it. Require a live IOProc and rebind on loss or rate changes.
+    private func refreshOutputDevice() {
+        let device = VRemoteAudioDevice.current()
+        stateLock.lock()
+        let rendered = renderedSinceCheck
+        renderedSinceCheck = false
+        stateLock.unlock()
+        missedRenderChecks = rendered || outputDevice == nil ? 0 : missedRenderChecks + 1
+        if device != outputDevice || missedRenderChecks >= 2 {
+            stopOutputDevice()
+        }
+        let ready = rendered && outputDevice != nil && outputIOProcID != nil
+        if outputDevice == nil, let device {
+            startOutputDevice(device)
+        }
+        if ready != isOutputDeviceAvailable {
+            isOutputDeviceAvailable = ready
+            onRouteChanged?(isMixActive)
+        }
+    }
+
+    private func startOutputDevice(_ device: VRemoteAudioDevice) {
+        let deviceID = device.id
         var ioProcID: AudioDeviceIOProcID?
         let createStatus = AudioDeviceCreateIOProcIDWithBlock(
             &ioProcID,
@@ -458,15 +584,32 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             return
         }
 
-        outputDeviceID = deviceID
+        stateLock.lock()
+        outputDevice = device
+        stateLock.unlock()
         outputIOProcID = ioProcID
-        print("[AUDIO] vRemote IOProc 已启动: id=\(deviceID), 48000 Hz stereo")
+        print("[AUDIO] vRemote IOProc 已启动: id=\(deviceID), \(device.sampleRate) Hz stereo")
     }
 
     private func render(_ outputData: UnsafeMutablePointer<AudioBufferList>) {
+        #if VR_DEV_VOICE
+        stateLock.lock()
+        if !mixActive, let siriFeed, let device = outputDevice,
+           VRVoiceRender(siriFeed, device.id, outputData) {
+            renderedSinceCheck = true
+            renderCallbackCount += 1
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+        #endif
         let buffers = UnsafeMutableAudioBufferListPointer(outputData)
-        guard let first = buffers.first else { return }
-        let firstChannels = max(1, Int(first.mNumberChannels))
+        guard let first = buffers.first, buffers.count == 1 || buffers.count == 2 else { return }
+        let firstChannels = 2 / buffers.count
+        guard buffers.allSatisfy({
+            $0.mData != nil && Int($0.mNumberChannels) == firstChannels &&
+            $0.mDataByteSize == first.mDataByteSize
+        }) else { return }
         let frameCount = Int(first.mDataByteSize) /
             MemoryLayout<Float>.size /
             firstChannels
@@ -504,7 +647,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             }
 
             let macAvailable = pendingMac.count - pendingMacIndex
-            let macReady = max(0, macAvailable - Self.macAlignmentDelayFrames)
+            let macReady = max(0, macAvailable - macAlignmentDelayFrames)
             if macReady > 0 {
                 macTaken = min(frameCount, macReady)
                 mac.replaceSubrange(
@@ -518,6 +661,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
             compactMacBufferIfNeededLocked()
         }
         renderCallbackCount += 1
+        renderedSinceCheck = true
         stateLock.unlock()
 
         if let firstRemoteRenderDescription {
@@ -565,6 +709,8 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         pendingMacIndex = 0
         pendingRemote.removeAll(keepingCapacity: true)
         pendingRemoteIndex = 0
+        macPhase = 0
+        remotePhase = 0
     }
 
     private func compactMacBufferIfNeededLocked() {
@@ -575,7 +721,7 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         trimBufferIfNeededLocked(
             bufferCount: pendingMac.count,
             index: &pendingMacIndex,
-            extraFrames: Self.macAlignmentDelayFrames
+            extraFrames: macAlignmentDelayFrames
         )
     }
 
@@ -596,49 +742,11 @@ final class AudioPipe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         index: inout Int,
         extraFrames: Int
     ) {
-        let maximumQueuedFrames = Int(Self.outputSampleRate * 2) + extraFrames
+        let maximumQueuedFrames = Int((outputDevice?.sampleRate ?? 0) * 2) + extraFrames
         let available = bufferCount - index
         if available > maximumQueuedFrames {
             index += available - maximumQueuedFrames
         }
-    }
-
-    private static func findOutputDevice(named targetName: String) -> AudioDeviceID? {
-        var propertySize: UInt32 = 0
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address, 0, nil, &propertySize
-        ) == noErr else { return nil }
-
-        let count = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
-        var devices = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address, 0, nil, &propertySize, &devices
-        ) == noErr else { return nil }
-
-        for id in devices where id != 0 {
-            var nameRef: Unmanaged<CFString>?
-            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            var nameAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioObjectPropertyName,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            guard AudioObjectGetPropertyData(
-                id, &nameAddress, 0, nil, &nameSize, &nameRef
-            ) == noErr else { continue }
-            guard let name = nameRef?.takeRetainedValue() as String? else { continue }
-            if name.caseInsensitiveCompare(targetName) == .orderedSame {
-                return id
-            }
-        }
-        return nil
     }
 
     // MARK: - Diagnostics

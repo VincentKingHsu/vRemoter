@@ -147,7 +147,11 @@ final class ChromecastRemoteHIDBridge {
         result: IOReturn,
         device: IOHIDDevice
     ) {
-        guard result == kIOReturnSuccess, activeDevice == nil else { return }
+        guard result == kIOReturnSuccess else {
+            print("[CAST-HID] device match failed: " + String(format: "0x%08X", UInt32(bitPattern: result)))
+            return
+        }
+        guard activeDevice == nil else { return }
         // IOHIDManagerOpen already opened every current and future matching
         // HID collection with the requested access mode.
         activeDevice = device

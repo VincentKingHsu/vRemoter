@@ -23,8 +23,7 @@ enum DonationPromptSchedule {
     private static let handledVersionKey = "vRemoter.donation.handledVersion"
 
     static var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "development"
+        BuildVersion.current
     }
 
     static func shouldPresent(isHealthy: Bool, now: Date = Date()) -> Bool {
