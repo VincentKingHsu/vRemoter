@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'">
+<title>__MARK__</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#0c1925; color:#eef6ff; font:15px -apple-system,sans-serif; user-select:none }
+main { width:min(620px,84vw); margin:auto; padding:20px 0 }
+.row { padding:14px 0; color:#80a2bd; border-bottom:1px solid #274052; font-variant-numeric:tabular-nums }
+section { position:fixed; left:50%; top:52%; transform:translate(-50%,-50%); width:min(570px,80vw);
+  padding:22px; background:#182d40; border:1px solid #48647c; border-radius:20px; box-shadow:0 10px 45px #071522 }
+h1 { font-size:20px; margin:0 0 5px }
+p { margin:0; line-height:1.6; color:#b2c7db }
+#lane { margin:18px 0; height:112px; background:#102030; border-radius:14px; display:grid; place-items:center }
+#chip { background:#60e2c1; color:#0a3230; font-weight:650; padding:20px 32px; border-radius:12px; cursor:pointer; touch-action:none }
+output { color:#96cdff; font-size:16px; line-height:24px; font-variant-numeric:tabular-nums }
+</style>
+<main></main>
+<section>
+  <h1>A2540　Safari 触控测试</h1>
+  <p>箭头放在色块上，短按圆心一次或快速连按两次。沿外圈旋转可滚动背景行号。</p>
+  <div id="lane"><div id="chip">点我或拖动我</div></div>
+  <output></output>
+  <!-- paste sample -->
+</section>
+<script>
+const chip=document.querySelector('#chip'), lane=document.querySelector('#lane')
+const rows=document.querySelector('main'), mark=document.title
+let clicks=0, doubles=0, drags=0, wheels=0, dx=0, origin=0, start=null, moved=false
+for(let i=1;i<=150;i++){
+  const row=document.createElement('div')
+  row.className='row'
+  row.textContent=String(i).padStart(3,'0')+'　·　A2540'
+  rows.append(row)
+}
+function refresh(){
+  document.querySelector('output').textContent='点击 '+clicks+' 次　双击 '+doubles+' 组　拖动 '+drags+'　滚轮 '+wheels
+  document.title=mark+' C'+clicks+' D'+drags+' W'+wheels
+}
+chip.addEventListener('pointerdown',e=>{
+  if(e.button!==0) return
+  start=e.clientX
+  origin=dx
+  moved=false
+  chip.setPointerCapture(e.pointerId)
+})
+chip.addEventListener('pointermove',e=>{
+  if(start===null||!(e.buttons&1)) return
+  const dist=e.clientX-start, edge=Math.max(0,(lane.clientWidth-chip.clientWidth)/2-6)
+  if(Math.abs(dist)>3) moved=true
+  dx=Math.max(-edge,Math.min(edge,origin+dist))
+  chip.style.transform='translateX('+dx+'px)'
+})
+chip.addEventListener('pointerup',e=>{
+  if(start!==null && moved) drags++
+  start=null
+  refresh()
+})
+chip.addEventListener('pointercancel',()=>{start=null})
+chip.addEventListener('click',()=>{if(!moved){clicks++;refresh()}})
+chip.addEventListener('dblclick',()=>{if(!moved){doubles++;refresh()}})
+window.addEventListener('wheel',e=>{if(e.deltaY){wheels++;refresh()}},{passive:true})
+refresh()
+</script>
+</html>

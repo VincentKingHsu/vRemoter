@@ -7,7 +7,11 @@ SCRIPT_DIR="${SCRIPT_DIR:h}"
 OUTPUT="$SCRIPT_DIR/.build/vremote-self-test"
 
 mkdir -p "${OUTPUT:h}"
-swiftc \
+swiftc -D DEBUG -module-cache-path "$SCRIPT_DIR/.build/ModuleCache" \
+  "$SCRIPT_DIR/Sources/vRemote/BuildVersion.swift" \
+  "$SCRIPT_DIR/Sources/vRemote/Localization.swift" \
+  "$SCRIPT_DIR/Sources/vRemote/RemoteConnection.swift" \
+  "$SCRIPT_DIR/Sources/vRemote/SiriRemoteInput.swift" \
   "$SCRIPT_DIR/Sources/vRemote/ATVV/BridgeError.swift" \
   "$SCRIPT_DIR/Sources/vRemote/ATVV/ADPCMDecoder.swift" \
   "$SCRIPT_DIR/Sources/vRemote/ATVV/ATVVProtocol.swift" \

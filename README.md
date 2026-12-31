@@ -13,6 +13,10 @@ vRemoter 把蓝牙语音遥控器变成 macOS 上的 Vibe Coding 控制器：遥
 - X6-Remote（VID `0x1D5A` / PID `0xC081`）
 - Google Chromecast Remote（VID `0x18D1` / PID `0x9450`）
 
+开发版还支持 [Apple TV Siri Remote 第二代（A2540，Lightning）](DevDocs/SIRI-REMOTE-A2540.md)。可单独启用圆盘鼠标，或在“音频”页选择 Mac 和遥控器麦克风，通过 `vRemoteDr 2ch` 将混音发送到一个目标。豆包在按住 Siri 侧键时听写，松手结束。Skydive 确认传音后，已开启的 Mac 麦克风会持续送音，按住 Siri 可混入遥控器声音。按 Esc 可停止 vRemoter 的输出，使用 Skydive 后还需在该应用内静音。
+
+**仅在选用遥控器麦克风时**，需要 Apple 蓝牙日志描述文件、PacketLogger 和本机管理员授权。描述文件可能让系统记录整机蓝牙私密日志，测试结束后请移除。开发版的授权会话最长 8 小时，每次按住最多收音 60 秒，单次蓝牙诊断最多 65 秒。详见[使用步骤和隐私说明](DevDocs/SIRI-REMOTE-A2540.md#开发版新界面和-skydive-直接语音)。
+
 Chromecast Remote 已实现语音键双模式：短按第一次打开、第二次关闭；长按时持续录音，松手自动关闭。APP 还提供按型号保存的按键映射，可把方向、确认、返回、Home、YouTube、Netflix、信源、音量等按键改为常用 macOS 操作。
 
 当前版本：`1.2.3`

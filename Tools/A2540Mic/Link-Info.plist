@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.vremoter.A2540Link</string>
+    <key>CFBundleName</key><string>A2540-Link</string>
+    <key>CFBundleExecutable</key><string>A2540-Link</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSMultipleInstancesProhibited</key><true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>核对已连接的 A2540 是否公开语音报告。只查询服务与报告描述符，不扫描、不录音。</string>
+</dict>
+</plist>

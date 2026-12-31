@@ -55,6 +55,10 @@ enum PermissionKind: String, Identifiable, CaseIterable {
         }
     }
 
+    private var targetName: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "vRemote Dev"
+    }
+
     var guidance: [String] {
         switch self {
         case .doubaoInput:
@@ -87,8 +91,8 @@ enum PermissionKind: String, Identifiable, CaseIterable {
                     "System Settings will open Privacy & Security > Microphone."
                 ),
                 L10n.text(
-                    "找到 vRemote（或 vRemoter），打开右侧开关；若已经打开，关闭后重新打开一次。",
-                    "Find vRemote or vRemoter and enable it. If already enabled, turn it off and on once."
+                    "找到 \(targetName)，按需允许它使用 Mac 麦克风。",
+                    "Allow \(targetName) to use the Mac microphone."
                 )
             ]
         case .accessibility:
@@ -98,8 +102,8 @@ enum PermissionKind: String, Identifiable, CaseIterable {
                     "System Settings will open Privacy & Security > Accessibility."
                 ),
                 L10n.text(
-                    "找到 vRemote（或 vRemoter）并打开开关。列表中没有时，点加号选择应用。",
-                    "Enable vRemote or vRemoter. If it is missing, use the plus button to add the app."
+                    "如需发送快捷键，请允许 \(targetName)。列表中没有时，点加号选择对应的 .app。",
+                    "To send shortcuts, enable \(targetName). If missing, use + to select its .app."
                 )
             ]
         case .inputMonitoring:
@@ -109,8 +113,8 @@ enum PermissionKind: String, Identifiable, CaseIterable {
                     "System Settings will open Privacy & Security > Input Monitoring."
                 ),
                 L10n.text(
-                    "找到 vRemote（或 vRemoter）并打开开关。macOS 提示重新启动时允许它重新打开。",
-                    "Enable vRemote or vRemoter, then allow macOS to relaunch it when prompted."
+                    "如需监听系统输入，请允许 \(targetName)。如系统提示重新打开，可在方便时再操作。",
+                    "To listen to system input, enable \(targetName). If prompted, reopen it when ready."
                 )
             ]
         case .bluetooth:
@@ -120,8 +124,8 @@ enum PermissionKind: String, Identifiable, CaseIterable {
                     "System Settings will open Privacy & Security > Bluetooth."
                 ),
                 L10n.text(
-                    "找到 vRemote（或 vRemoter）并打开开关，然后返回应用等待遥控器重新连接。",
-                    "Enable vRemote or vRemoter, then return to the app and wait for the remote to reconnect."
+                    "允许 \(targetName) 使用蓝牙，然后返回应用。",
+                    "Allow \(targetName) to use Bluetooth and return to the app."
                 )
             ]
         }
@@ -183,9 +187,12 @@ private enum GuideAsset {
 
 private enum RemoteImageAsset {
     static func image(for remote: SupportedRemoteID) -> NSImage? {
-        let name = remote == .chromecast
-            ? "chromecast-voice-remote"
-            : "x6-remote"
+        let name: String
+        switch remote {
+        case .chromecast: name = "chromecast-voice-remote"
+        case .x6: name = "x6-remote"
+        case .siriRemote2: return nil
+        }
         let candidates: [URL?] = [
             Bundle.main.resourceURL?
                 .appendingPathComponent("RemoteImages", isDirectory: true)
@@ -200,7 +207,7 @@ private enum RemoteImageAsset {
     }
 }
 
-private enum ConsoleModal: Identifiable {
+enum ConsoleModal: Identifiable {
     case permission(PermissionKind)
     case donationPrompt
     case donation
@@ -216,7 +223,7 @@ private enum ConsoleModal: Identifiable {
     }
 }
 
-private enum ConsolePage: String, CaseIterable, Identifiable {
+enum ConsolePage: String, CaseIterable, Identifiable {
     case mixer
     case mapping
 
@@ -237,15 +244,89 @@ private enum ConsolePage: String, CaseIterable, Identifiable {
     }
 }
 
+// Preflight the current process. Neither global event API establishes
+// whether a specific remote's IOHID interface was opened successfully.
+struct InputPermissions: Equatable {
+    let accessibility: Bool
+    let post: Bool
+    let listen: Bool
+
+    static let unavailable = Self(accessibility: false, post: false, listen: false)
+
+    static func current() -> Self {
+        Self(accessibility: AXIsProcessTrusted(), post: CGPreflightPostEventAccess(),
+             listen: CGPreflightListenEventAccess())
+    }
+
+    var accessibilityLabel: String {
+        switch (accessibility, post) {
+        case (true, true): L10n.text("已授权 · 可发送快捷键", "Granted · Can send shortcuts")
+        case (true, false): L10n.text("已授权 · 发送快捷键受限", "Granted · Sending restricted")
+        case (false, true): L10n.text("未授权 · 可发送快捷键", "Not granted · Can send shortcuts")
+        case (false, false): L10n.text("当前进程未获授权", "Not granted to this process")
+        }
+    }
+}
+
 @MainActor
-private final class ConsoleViewModel: ObservableObject {
+final class ConsoleViewModel: ObservableObject {
     @Published var selectedPage: ConsolePage = CommandLine.arguments.contains(
         "--mapping-window-demo"
     ) ? .mapping : .mixer
     @Published var status = "启动中"
-    @Published var hidConnected = false
-    @Published var bleConnected = false
-    @Published var remoteStreaming = false
+    @Published var connections = RemoteConnections()
+    private static let selectionKey = "vRemoter.selectedRemoteModel"
+    private let defaults: UserDefaults
+    @Published private(set) var preferredDevice: SupportedRemoteID?
+    var onSelectionChanged: (() -> Void)?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        preferredDevice = defaults.string(forKey: Self.selectionKey).flatMap(SupportedRemoteID.init(rawValue:))
+    }
+
+    func selectDevice(_ remote: SupportedRemoteID) {
+        preferredDevice = remote
+        defaults.set(remote.rawValue, forKey: Self.selectionKey)
+        onSelectionChanged?()
+    }
+
+    var selectedDevice: SupportedRemoteID { preferredDevice ?? connections.suggestedDevice }
+    var selectedStatus: RemoteConnections.Status { connections.status(for: selectedDevice) }
+    var connectionLabel: String {
+        #if VR_DEV_VOICE
+        if selectedDevice == .siriRemote2 && !macOnly {
+            return "Siri Remote · " + connections.siriRemote.label
+        }
+        #endif
+        return connections.connectionLabel(for: selectedDevice, macEnabled: macInputEnabled)
+    }
+    var recording: Bool { connections.recordingDevice != nil }
+    var audioDevice: SupportedRemoteID { connections.recordingDevice ?? selectedDevice }
+    #if VR_DEV_VOICE
+    func showsSiriMixer(running: Bool) -> Bool {
+        !macOnly && (audioDevice == .siriRemote2 || (running && !recording))
+    }
+    var canMonitorSiri: Bool {
+        selectedPage == .mixer && activeModal == nil && !macOnly && audioDevice == .siriRemote2
+    }
+    #endif
+    var macOnly: Bool {
+        #if VR_DEV_VOICE
+        // Only the original mapped Mac trigger bypasses the A2540 mixer.
+        return connections.siriRecording && !connections.siriMixerActive
+        #else
+        return audioDevice == .siriRemote2
+        #endif
+    }
+    var ready: Bool {
+        #if VR_DEV_VOICE
+        if selectedDevice == .siriRemote2 && !macOnly {
+            return [.detected, .mapped].contains(connections.siriRemote)
+        }
+        #endif
+        return selectedStatus == .ready || (selectedStatus == .siriRemote(.mapped) && macInputEnabled)
+    }
     @Published var macInputEnabled = true
     @Published var remoteInputEnabled = true
     @Published var doubaoIsRecording = false
@@ -254,11 +335,14 @@ private final class ConsoleViewModel: ObservableObject {
     @Published var macLevelDB = -120.0
     @Published var remoteLevelDB = -120.0
     @Published var microphoneGranted = false
-    @Published var accessibilityGranted = false
-    @Published var inputMonitoringGranted = false
+    @Published private(set) var inputPermissions = InputPermissions.unavailable
+    var onInputPermissionsChanged: ((InputPermissions) -> Void)?
+    var accessibilityGranted: Bool { inputPermissions.accessibility }
+    var inputMonitoringGranted: Bool { inputPermissions.listen }
+    var needsPermissions: Bool {
+        !microphoneGranted || !accessibilityGranted || !inputPermissions.post || !inputMonitoringGranted
+    }
     @Published var bluetoothGranted = false
-    @Published var x6Connected = false
-    @Published var chromecastConnected = false
     @Published var inputTriggerKey = AppStorage.inputTriggerKey
     @Published var activeModal: ConsoleModal?
     @Published var showX6MicHint = !UserDefaults.standard.bool(
@@ -298,19 +382,23 @@ private final class ConsoleViewModel: ObservableObject {
         onRemoteInputEnabledChanged?(enabled)
     }
 
+    func updateInputPermissions(_ permissions: InputPermissions) {
+        guard inputPermissions != permissions else { return }
+        inputPermissions = permissions
+        onInputPermissionsChanged?(permissions)
+    }
+
     func refreshPermissions() {
         let demoMode = ProcessInfo.processInfo.environment["VREMOTER_PERMISSION_DEMO"] == "1"
             || CommandLine.arguments.contains("--permission-demo")
         if demoMode {
             microphoneGranted = false
-            accessibilityGranted = false
-            inputMonitoringGranted = false
+            inputPermissions = .unavailable
             bluetoothGranted = false
             return
         }
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        accessibilityGranted = AXIsProcessTrusted()
-        inputMonitoringGranted = CGPreflightListenEventAccess()
+        updateInputPermissions(.current())
         if #available(macOS 11.0, *) {
             bluetoothGranted = CBManager.authorization == .allowedAlways
         } else {
@@ -393,12 +481,9 @@ private final class ConsoleViewModel: ObservableObject {
             return
         }
         let doubaoHealthy = !doubaoIsRecording || doubaoUsesVRemote
-        let allHealthy = hidConnected
-            && bleConnected
+        let allHealthy = ready
             && driverAvailable
-            && microphoneGranted
-            && accessibilityGranted
-            && inputMonitoringGranted
+            && !needsPermissions
             && doubaoHealthy
         guard DonationPromptSchedule.shouldPresent(isHealthy: allHealthy) else { return }
         presentDonationPrompt()
@@ -422,10 +507,28 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
     var onInputTriggerChanged: (() -> Void)?
     var onRemoteMappingEnabledChanged: ((SupportedRemoteID, Bool) -> Void)?
 
-    private let model = ConsoleViewModel()
+    private let model: ConsoleViewModel
+    var preferredDevice: SupportedRemoteID? { model.preferredDevice }
+    #if VR_DEV_VOICE
+    var siriMixerInFront: Bool {
+        guard let window, window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
+              NSApp.modalWindow == nil else { return false }
+        return model.canMonitorSiri
+    }
+    #endif
+    var onSelectionChanged: (() -> Void)? {
+        get { model.onSelectionChanged }
+        set { model.onSelectionChanged = newValue }
+    }
+    var onInputPermissionsChanged: ((InputPermissions) -> Void)? {
+        get { model.onInputPermissionsChanged }
+        set { model.onInputPermissionsChanged = newValue }
+    }
     private var permissionTimer: Timer?
 
-    init() {
+    init(model: ConsoleViewModel? = nil) {
+        let model = model ?? ConsoleViewModel()
+        self.model = model
         let windowSize = Self.windowSize
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: windowSize),
@@ -489,32 +592,24 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
 
     func update(
         status: String,
-        hidConnected: Bool,
-        bleConnected: Bool,
-        remoteStreaming: Bool,
+        connections: RemoteConnections,
         macInputEnabled: Bool,
         remoteInputEnabled: Bool,
         doubaoIsRecording: Bool,
         doubaoInput: String,
         driverAvailable: Bool,
-        x6Connected: Bool,
-        chromecastConnected: Bool,
         macLevelDB: Double? = nil,
         remoteLevelDB: Double? = nil
     ) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.model.status = status
-            self.model.hidConnected = hidConnected
-            self.model.bleConnected = bleConnected
-            self.model.remoteStreaming = remoteStreaming
+            self.model.connections = connections
             self.model.macInputEnabled = macInputEnabled
             self.model.remoteInputEnabled = remoteInputEnabled
             self.model.doubaoIsRecording = doubaoIsRecording
             self.model.doubaoInput = doubaoInput
             self.model.driverAvailable = driverAvailable
-            self.model.x6Connected = x6Connected
-            self.model.chromecastConnected = chromecastConnected
             if let macLevelDB { self.model.macLevelDB = macLevelDB }
             if let remoteLevelDB { self.model.remoteLevelDB = remoteLevelDB }
             self.model.refreshPermissions()
@@ -558,6 +653,12 @@ final class DebugWindowController: NSWindowController, NSWindowDelegate {
 private struct StudioMixerView: View {
     @ObservedObject var model: ConsoleViewModel
     @ObservedObject private var commerce = CommerceConfigModel.shared
+    #if VR_DEV_VOICE
+    @ObservedObject private var voice = SiriRemoteVoice.shared
+    private var siriMixer: Bool {
+        model.showsSiriMixer(running: voice.running)
+    }
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
@@ -607,18 +708,6 @@ private struct StudioMixerView: View {
         }
     }
 
-    /// 主界面副标题：当前版本号 + 渠道后缀（如「1.2.3 Beta」）。
-    /// Beta 后缀来自 Info.plist 的 VRemoterBetaSuffix；发布正式版时置空即可。
-    private var versionLabel: String {
-        let version = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleShortVersionString"
-        ) as? String ?? "dev"
-        let suffix = Bundle.main.object(
-            forInfoDictionaryKey: "VRemoterBetaSuffix"
-        ) as? String ?? ""
-        return version + suffix
-    }
-
     private var header: some View {
         HStack(spacing: 10) {
             Image(nsImage: LogoAsset.image)
@@ -629,7 +718,7 @@ private struct StudioMixerView: View {
                 Text("vRemoter")
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(ConsoleTheme.text)
-                Text(versionLabel)
+                Text(BuildVersion.label)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(ConsoleTheme.secondary)
             }
@@ -640,13 +729,13 @@ private struct StudioMixerView: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 9, height: 9)
-                Text(model.remoteStreaming
-                    ? L10n.text("录音中", "Recording")
-                    : statusText)
+                Text(model.connections.recordingDevice.map {
+                    "\($0.shortName) · " + L10n.text("录音中", "Recording")
+                } ?? statusText)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(statusColor)
             }
-            if model.remoteStreaming {
+            if model.recording {
                 Button(L10n.text("结束录音", "Stop")) { model.onStopMicrophone?() }
                     .buttonStyle(ConsoleButtonStyle(
                         tone: ConsoleButtonTone.error,
@@ -676,27 +765,56 @@ private struct StudioMixerView: View {
     }
 
     private var statusText: String {
-        if !model.microphoneGranted || !model.accessibilityGranted || !model.inputMonitoringGranted {
+        if model.needsPermissions {
             return L10n.text("需要处理", "Action needed")
         }
-        if model.hidConnected && model.bleConnected {
-            return L10n.text("正在运行", "Running")
+        #if VR_DEV_VOICE
+        if model.selectedDevice == .siriRemote2 && model.ready && !model.macOnly {
+            return L10n.text("遥控器已连接", "Remote connected")
         }
-        return L10n.text("正在连接", "Connecting")
+        #endif
+        switch model.selectedStatus {
+        case .siriRemote(.mapped):
+            return model.macInputEnabled
+                ? L10n.text("按键就绪 · Mac 收音", "Keys ready · Mac mic")
+                : L10n.text("Mac 麦克风已关", "Mac mic off")
+        case .siriRemote(let state): return state.label
+        case .ready: return L10n.text("正在运行", "Running")
+        case .voiceOnly: return L10n.text("仅语音可用", "Voice only")
+        case .buttonsOnly: return L10n.text("仅按键可用", "Buttons only")
+        case .split: return L10n.text("部分连接", "Partial connection")
+        case .bluetoothOnly: return L10n.text("正在连接", "Connecting")
+        case .offline: return L10n.text("等待遥控器", "Waiting for remote")
+        }
     }
 
     private var statusColor: Color {
-        if model.remoteStreaming { return ConsoleTheme.amber }
-        if !model.microphoneGranted || !model.accessibilityGranted || !model.inputMonitoringGranted {
+        if model.recording { return ConsoleTheme.amber }
+        if model.needsPermissions {
             return ConsoleTheme.red
         }
-        return model.hidConnected && model.bleConnected
+        return model.ready
             ? ConsoleTheme.green
             : ConsoleTheme.amber
     }
 
     private var mixer: some View {
         HStack(spacing: 0) {
+            #if VR_DEV_VOICE
+            if siriMixer {
+                SiriMixerChannels(model: model, voice: voice)
+            } else {
+                legacyChannels
+            }
+            #else
+            legacyChannels
+            #endif
+        }
+        .background(panelBackground(ConsoleTheme.surface2, radius: 19))
+        .clipped()
+    }
+
+    @ViewBuilder private var legacyChannels: some View {
             InputChannelView(
                 title: L10n.text("MacBook 麦克风", "MacBook Mic"),
                 subtitle: L10n.text("电脑内置", "Built in"),
@@ -708,25 +826,47 @@ private struct StudioMixerView: View {
             Divider().overlay(ConsoleTheme.lineSoft)
             InputChannelView(
                 title: L10n.text("遥控器麦克风", "Remote Mic"),
-                subtitle: L10n.text("蓝牙语音遥控器", "Bluetooth Voice Remote"),
-                db: model.remoteLevelDB,
-                enabled: model.remoteInputEnabled,
-                purchaseLink: !commerce.config.availableStores.isEmpty,
-                showTestHint: model.showX6MicHint && model.hidConnected && model.bleConnected,
+                subtitle: model.macOnly
+                    ? L10n.text("Siri 键仅用 Mac 收音", "Siri uses the Mac mic")
+                    : model.audioDevice.shortName,
+                db: model.macOnly ? -120 : model.remoteLevelDB,
+                enabled: model.remoteInputEnabled && !model.macOnly,
+                purchaseLink: !model.macOnly && !commerce.config.availableStores.isEmpty,
+                showTestHint: model.showX6MicHint && model.audioDevice == .x6 && model.connections.status(for: .x6) == .ready,
                 onPurchase: model.showPurchase,
                 onToggle: model.setRemoteInputEnabled
             )
             .frame(width: 224)
+            .disabled(model.macOnly)
             Divider().overlay(ConsoleTheme.lineSoft)
             OutputChannelView(model: model)
                 .frame(width: 284)
-        }
-        .background(panelBackground(ConsoleTheme.surface2, radius: 19))
-        .clipped()
     }
 
     private var statusPanel: some View {
         VStack(spacing: 0) {
+            #if VR_DEV_VOICE
+            if siriMixer && voice.useSkydive {
+                StatusRow(
+                    title: L10n.text("Skydive 输入", "Skydive input"),
+                    value: voice.running ? voice.status : L10n.text("系统输入选 vRemoteDr 2ch，退出声音设置", "Set input to vRemoteDr 2ch, then quit Settings"),
+                    tone: voice.sending ? .good : .warning,
+                    action: voice.running ? nil : L10n.text("打开声音", "Open Sound"),
+                    onAction: model.openSoundInputSettings
+                )
+            } else {
+                doubaoRow
+            }
+            #else
+            doubaoRow
+            #endif
+            deviceRows
+        }
+        .padding(.horizontal, 15)
+        .background(panelBackground(ConsoleTheme.surface, radius: 19))
+    }
+
+    private var doubaoRow: some View {
             StatusRow(
                 title: L10n.text("豆包输入设备", "Doubao input"),
                 value: model.doubaoIsRecording
@@ -740,6 +880,9 @@ private struct StudioMixerView: View {
                     : nil,
                 onAction: { model.activeModal = .permission(.doubaoInput) }
             )
+    }
+
+    @ViewBuilder private var deviceRows: some View {
             StatusRow(
                 title: L10n.text("音频驱动", "Audio driver"),
                 value: model.driverAvailable
@@ -751,13 +894,19 @@ private struct StudioMixerView: View {
             )
             StatusRow(
                 title: L10n.text("遥控器连接", "Remote connection"),
-                value: x6Value,
-                tone: model.hidConnected && model.bleConnected ? .good : .warning,
-                action: model.hidConnected && model.bleConnected
-                    ? nil
-                    : L10n.text("蓝牙设置", "Bluetooth settings"),
-                onAction: { model.activeModal = .permission(.bluetooth) }
+                value: model.connectionLabel,
+                tone: model.ready ? .good : .warning,
+                action: model.bluetoothGranted ? L10n.text("切换设备", "Switch") : L10n.text("蓝牙权限", "Bluetooth permission"),
+                onAction: {
+                    if model.bluetoothGranted { model.selectedPage = .mapping }
+                    else { model.activeModal = .permission(.bluetooth) }
+                }
             )
+            .help(model.selectedStatus == .voiceOnly
+                ? L10n.text(
+                    "请检查 macOS 蓝牙配对。语音可单独连接，按键需要系统识别 HID 设备。",
+                    "Check Bluetooth pairing. Voice works independently. Buttons require a macOS HID device."
+                ) : model.connectionLabel)
             StatusRow(
                 title: L10n.text("麦克风权限", "Microphone"),
                 value: model.microphoneGranted
@@ -769,38 +918,22 @@ private struct StudioMixerView: View {
             )
             StatusRow(
                 title: L10n.text("辅助功能权限", "Accessibility"),
-                value: model.accessibilityGranted
-                    ? L10n.text("已授权", "Granted")
-                    : L10n.text("语音键无法正确映射", "Voice key mapping unavailable"),
-                tone: model.accessibilityGranted ? .good : .error,
-                action: model.accessibilityGranted ? nil : L10n.text("去授权", "Grant"),
+                value: model.inputPermissions.accessibilityLabel,
+                tone: model.accessibilityGranted && model.inputPermissions.post ? .good : .error,
+                action: model.accessibilityGranted && model.inputPermissions.post ? nil : L10n.text("查看设置", "Settings"),
                 onAction: { model.activeModal = .permission(.accessibility) }
             )
             StatusRow(
                 title: L10n.text("输入监控权限", "Input Monitoring"),
                 value: model.inputMonitoringGranted
                     ? L10n.text("已授权", "Granted")
-                    : L10n.text("无法监听遥控器语音键", "Cannot monitor remote voice key"),
+                    : L10n.text("当前进程未获系统事件监听权限", "System event listening not granted"),
                 tone: model.inputMonitoringGranted ? .good : .warning,
                 action: model.inputMonitoringGranted ? nil : L10n.text("去授权", "Grant"),
                 onAction: { model.activeModal = .permission(.inputMonitoring) }
             )
-        }
-        .padding(.horizontal, 15)
-        .background(panelBackground(ConsoleTheme.surface, radius: 19))
     }
 
-    private var x6Value: String {
-        if model.hidConnected && model.bleConnected {
-            return model.remoteStreaming
-                ? L10n.text("HID · BLE · 语音流传输中", "HID · BLE · Streaming")
-                : L10n.text("HID · BLE 已就绪", "HID · BLE ready")
-        }
-        if model.hidConnected || model.bleConnected {
-            return L10n.text("正在连接语音服务", "Connecting voice service")
-        }
-        return L10n.text("HID 与 BLE 未连接", "HID and BLE disconnected")
-    }
 }
 
 private struct ConsolePageSelector: View {
@@ -829,6 +962,9 @@ private struct ConsolePageSelector: View {
                             : Color.clear
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    // Plain buttons otherwise only hit the glyphs on the
+                    // transparent, unselected segment. Include its padding.
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(page.title)
@@ -843,18 +979,35 @@ private struct ConsolePageSelector: View {
 private struct KeyMappingView: View {
     @ObservedObject var model: ConsoleViewModel
     @ObservedObject private var mappings = RemoteMappingStore.shared
-    @State private var selectedDevice: SupportedRemoteID = .chromecast
+    private var selectedDevice: SupportedRemoteID { model.selectedDevice }
 
     var body: some View {
         VStack(spacing: 14) {
-            triggerPanel
-                .frame(height: 116)
+            #if VR_DEV_VOICE
+            if selectedDevice != .siriRemote2 { triggerPanel.frame(height: 116) }
+            #else
+            triggerPanel.frame(height: 116)
+            #endif
             HStack(spacing: 14) {
-                devicePanel
-                    .frame(width: 238)
+                devicePanel.frame(width: 238)
+                #if VR_DEV_VOICE
+                if selectedDevice == .siriRemote2 {
+                    SiriDailyPanel(model: model, warning: siriHint)
+                } else {
+                    mappingPanel
+                }
+                #else
                 mappingPanel
+                #endif
             }
         }
+    }
+
+    private var triggerHint: String {
+        return L10n.text(
+            "遥控器语音键与电脑键盘都使用这个按键控制豆包。这里必须与豆包输入法中的语音快捷键保持一致。",
+            "The remote voice key and Mac keyboard both use this trigger. It must match Doubao Input Method's voice shortcut."
+        )
     }
 
     private var triggerPanel: some View {
@@ -867,10 +1020,7 @@ private struct KeyMappingView: View {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(ConsoleTheme.text)
                 }
-                Text(L10n.text(
-                    "遥控器语音键与电脑键盘都使用这个按键控制豆包。这里必须与豆包输入法中的语音快捷键保持一致。",
-                    "The remote voice key and Mac keyboard both use this trigger. It must match Doubao Input Method's voice shortcut."
-                ))
+                Text(triggerHint)
                     .font(.system(size: 12.5))
                     .foregroundStyle(ConsoleTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -890,7 +1040,7 @@ private struct KeyMappingView: View {
                 }
                 .labelsHidden()
                 .frame(width: 158)
-                .disabled(model.remoteStreaming)
+                .disabled(model.recording)
                 if model.inputTriggerKey == .function {
                     Label(
                         L10n.text("Fn 需在本机测试", "Test Fn on this Mac"),
@@ -898,7 +1048,7 @@ private struct KeyMappingView: View {
                     )
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(ConsoleTheme.amber)
-                } else if model.remoteStreaming {
+                } else if model.recording {
                     Text(L10n.text("录音结束后可修改", "Stop recording to change"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(ConsoleTheme.tertiary)
@@ -918,16 +1068,24 @@ private struct KeyMappingView: View {
             DeviceSelectionRow(
                 title: SupportedRemoteID.chromecast.title,
                 signature: SupportedRemoteID.chromecast.signature,
-                connected: model.chromecastConnected,
+                connected: model.connections.chromecast.hid,
                 selected: selectedDevice == .chromecast
-            ) { selectedDevice = .chromecast }
+            ) { model.selectDevice(.chromecast) }
 
             DeviceSelectionRow(
                 title: SupportedRemoteID.x6.title,
                 signature: SupportedRemoteID.x6.signature,
-                connected: model.x6Connected,
+                connected: model.connections.x6.hid,
                 selected: selectedDevice == .x6
-            ) { selectedDevice = .x6 }
+            ) { model.selectDevice(.x6) }
+
+            DeviceSelectionRow(
+                title: "Apple TV · Siri Remote",
+                signature: SupportedRemoteID.siriRemote2.signature,
+                connected: model.connections.siriRemote == .mapped || model.connections.siriRemote == .detected,
+                selected: selectedDevice == .siriRemote2,
+                status: model.connections.siriRemote.label
+            ) { model.selectDevice(.siriRemote2) }
 
             Spacer()
             Label(
@@ -950,13 +1108,17 @@ private struct KeyMappingView: View {
             VStack(spacing: 10) {
                 RemoteProductImage(kind: selectedDevice)
                     .frame(width: 128)
-                Text(selectedDevice == .chromecast
-                    ? L10n.text("14 个可映射键", "14 mappable buttons")
-                    : L10n.text("15 个正面可映射键", "15 mappable front buttons"))
+                Text(mappingSummary)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(ConsoleTheme.secondary)
                     .multilineTextAlignment(.center)
-                if selectedDevice == .x6 {
+                if selectedDevice == .siriRemote2 {
+                    Text(siriHint)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(model.macInputEnabled ? ConsoleTheme.secondary : ConsoleTheme.amber)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if selectedDevice == .x6 {
                     Text(L10n.text(
                         "鼠标模式键由设备内部处理",
                         "Mouse Mode is handled by the device"
@@ -976,7 +1138,9 @@ private struct KeyMappingView: View {
                         Text(selectedDevice.title)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(ConsoleTheme.text)
-                        Text(L10n.text("点击右侧菜单修改按键", "Use each menu to assign a key"))
+                        Text(selectedDevice == .siriRemote2
+                            ? L10n.text("A2540 · Lightning · 实验性", "A2540 · Lightning · Experimental")
+                            : L10n.text("点击右侧菜单修改按键", "Use each menu to assign a key"))
                             .font(.system(size: 10.5))
                             .foregroundStyle(ConsoleTheme.tertiary)
                     }
@@ -992,6 +1156,12 @@ private struct KeyMappingView: View {
                     .controlSize(.small)
                 }
                 Divider().overlay(ConsoleTheme.lineSoft)
+                #if VR_DEV_MOUSE
+                if selectedDevice == .siriRemote2 {
+                    SiriRemoteMouseControls(mapped: mappings.isEnabled(.siriRemote2))
+                    Divider().overlay(ConsoleTheme.lineSoft)
+                }
+                #endif
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(RemoteProfiles.buttons(for: selectedDevice)) { button in
@@ -1003,6 +1173,7 @@ private struct KeyMappingView: View {
                         }
                     }
                 }
+                .id(selectedDevice)
                 HStack {
                     if !mappings.isEnabled(selectedDevice) {
                         Label(
@@ -1026,14 +1197,251 @@ private struct KeyMappingView: View {
         .padding(15)
         .background(panelBackground(ConsoleTheme.surface, radius: 17))
     }
+
+    private var mappingSummary: String {
+        switch selectedDevice {
+        case .chromecast: L10n.text("14 个可映射键", "14 mappable buttons")
+        case .x6: L10n.text("15 个正面可映射键", "15 mappable front buttons")
+        case .siriRemote2: L10n.text("12 项按键映射", "12 key mappings")
+        }
+    }
+
+    private var siriHint: String {
+        if model.connections.siriRemote == .noSiriKey {
+            return L10n.text("当前按键接口未提供 Siri 键。请尝试重新连接。", "No Siri key on this interface. Try reconnecting.")
+        }
+        if model.connections.siriRemote == .blocked {
+            return L10n.text("请检查输入监控权限和按键占用，再重新启用映射。", "Check Input Monitoring and other remappers, then enable again.")
+        }
+        if !model.inputPermissions.post {
+            return L10n.text("请在音频页检查辅助功能权限，允许应用发送快捷键。", "Check Accessibility on the Audio tab to allow keyboard shortcuts.")
+        }
+        #if VR_DEV_VOICE
+        return ""
+        #else
+        if !model.macInputEnabled {
+            return L10n.text("使用 Siri 键前请在混音页打开 Mac 麦克风。", "Turn on the Mac mic in the mixer to use Siri.")
+        }
+        return L10n.text("Siri 键用 Mac 麦克风\n短按切换，长按松手结束", "Siri uses the Mac mic.\nTap to toggle or hold to talk.")
+        #endif
+    }
 }
+
+#if VR_DEV_VOICE
+/// These switches stage one transient session. The mapping store is independent.
+private struct SiriDailyPanel: View {
+    @ObservedObject var model: ConsoleViewModel
+    let warning: String
+    @ObservedObject private var mappings = RemoteMappingStore.shared
+    @ObservedObject private var mouse = SiriRemoteMouse.shared
+    @ObservedObject private var voice = SiriRemoteVoice.shared
+    @State private var started = false
+
+    private var busy: Bool { voice.running || mouse.running }
+    private var mapped: Bool { mappings.isEnabled(.siriRemote2) }
+    private var canStart: Bool { voice.includeVoice ? voice.hasInput : voice.includeMouse }
+
+    private func startOrStop() {
+        if busy {
+            voice.stop()
+            mouse.stop()
+            return
+        }
+        started = true
+        voice.clearNotice()
+        if voice.includeMouse { mouse.prepare(together: voice.includeVoice) }
+        else if voice.includeVoice { voice.prepare() }
+    }
+
+    private var notice: String {
+        if mouse.awaitingVoice || (mouse.running && !voice.running) { return mouse.status }
+        if voice.running || (started && voice.includeVoice && !voice.status.isEmpty) { return voice.status }
+        if started && voice.includeMouse && !mouse.status.isEmpty { return mouse.status }
+        if voice.includeVoice && !voice.hasInput { return L10n.text("请在音频页打开麦克风", "Choose a mic in Audio") }
+        if !canStart { return L10n.text("请选择鼠标或语音", "Choose mouse or voice") }
+        if !warning.isEmpty { return warning }
+        if !voice.includeVoice { return L10n.text("仅鼠标模式无需听写授权", "Mouse only · No voice authorization needed") }
+        if !voice.includeRemote { return L10n.text("仅 Mac · 无需蓝牙诊断授权", "Mac only · No diagnostic authorization") }
+        return L10n.text("授权 8 小时  ·  单句 60 秒  ·  蓝牙诊断 65 秒上限",
+                         "Voice up to 8 hours  ·  60s per hold  ·  65s diagnostics")
+    }
+
+    private var tip: String {
+        if voice.includeVoice && voice.useSkydive && voice.includeMac {
+            return voice.includeRemote
+                ? L10n.text("确认后持续发送 Mac 声音，按住 Siri 混入遥控器。Esc 停止，记得在 Skydive 静音。", "Mac stays live after confirmation. Hold Siri to mix. Esc stops output. Mute Skydive when done.")
+                : L10n.text("确认后持续发送 Mac 声音，Esc 停止。用完请在 Skydive 静音。", "Mac stays live after confirmation. Esc stops output. Mute Skydive when done.")
+        }
+        if voice.includeVoice && voice.useSkydive {
+            return L10n.text("选 vRemoteDr 2ch，退出声音设置。授权后在 Skydive 开麦，按浮条提示确认。用完请静音。",
+                             "Select vRemoteDr 2ch, close Sound settings, then authorize. Unmute Skydive, confirm if prompted, and mute after use.")
+        }
+        if voice.includeVoice {
+            return L10n.text("豆包选 vRemoteDr 2ch 和「按住 Fn 说话」。\n点回输入框，按住 Siri 说话，松开结束。",
+                             "Set Doubao to vRemoteDr 2ch and hold Fn. In a text field, hold Siri to dictate and release to finish.")
+        }
+        return L10n.text("直接滑动移动光标，画圈滚动，轻放圆心至就绪后偏移拖动。",
+                         "Swipe to move, circle to scroll, rest on the center then slide to drag.")
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(spacing: 10) {
+                RemoteProductImage(kind: .siriRemote2)
+                    .frame(width: 128)
+                Text(L10n.text("12 项按键映射", "12 key mappings"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(ConsoleTheme.secondary)
+                Text("A2540 · Lightning")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(ConsoleTheme.tertiary)
+            }
+            .frame(width: 130)
+            Divider().overlay(ConsoleTheme.lineSoft)
+            controls
+                .frame(maxWidth: .infinity)
+        }
+        .padding(15)
+        .background(panelBackground(ConsoleTheme.surface, radius: 17))
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(SupportedRemoteID.siriRemote2.title)
+                    .font(.system(size: 16, weight: .semibold))
+                Spacer()
+                Text(L10n.text("Esc 急停", "Esc to stop"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ConsoleTheme.secondary)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(panelBackground(ConsoleTheme.surface2, radius: 6))
+            }
+            Divider().overlay(ConsoleTheme.lineSoft)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    heading("cursorarrow.motionlines", L10n.text("遥控鼠标", "Mouse"))
+                    Spacer()
+                    Toggle(L10n.text("遥控鼠标", "Mouse"), isOn: $voice.includeMouse)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+                HStack(spacing: 12) {
+                    Toggle(L10n.text("圆心改鼠标", "Center clicks"), isOn: $mouse.center)
+                    Toggle(L10n.text("长按复制粘贴", "Hold to copy/paste"), isOn: $mouse.shortcuts)
+                        .help(L10n.text("长按返回复制，长按 TV 粘贴", "Hold Back to copy, TV to paste"))
+                    Toggle(L10n.text("轻点单击", "Tap to click"), isOn: $mouse.tap)
+                }
+                .toggleStyle(.checkbox).controlSize(.small)
+                .font(.system(size: 11.5))
+                .disabled(!voice.includeMouse)
+                Divider().overlay(ConsoleTheme.lineSoft)
+                HStack(spacing: 6) {
+                    heading("waveform", L10n.text("Siri 侧键", "Siri voice"))
+                    Spacer(minLength: 1)
+                    Picker(L10n.text("语音目标", "Destination"), selection: $voice.useSkydive) {
+                        Text(L10n.text("豆包听写", "Doubao dictation")).tag(false)
+                        Text(L10n.text("Skydive 直接语音", "Skydive voice")).tag(true)
+                    }
+                    .labelsHidden().frame(width: 147)
+                    .disabled(!voice.includeVoice)
+                    Toggle(L10n.text("Siri 侧键语音", "Siri voice"), isOn: $voice.includeVoice)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+                Text(tip)
+                    .font(.system(size: 11.5)).foregroundStyle(ConsoleTheme.secondary)
+                    .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 32, alignment: .topLeading)
+            }
+            .disabled(busy).tint(ConsoleTheme.green)
+            .onChange(of: voice.useSkydive) { _ in started = false }
+            .onChange(of: voice.includeVoice) { _ in started = false }
+            .onChange(of: voice.includeMouse) { _ in started = false }
+
+            VStack(spacing: 7) {
+                Button(action: startOrStop) {
+                    Label(busy ? L10n.text("停止并释放", "Stop and release") : L10n.text("启动遥控器", "Start remote"),
+                          systemImage: busy ? "stop.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ConsoleTheme.black)
+                        .frame(maxWidth: .infinity).frame(height: 36)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(busy ? ConsoleTheme.red : ConsoleTheme.green))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(!busy && !canStart).opacity(canStart || busy ? 1 : 0.4)
+                Text(notice).font(.system(size: 11))
+                    .foregroundStyle(busy ? ConsoleTheme.green : ConsoleTheme.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().overlay(ConsoleTheme.lineSoft)
+            mappingsPanel
+        }
+        .foregroundStyle(ConsoleTheme.text)
+    }
+
+    private func heading(_ icon: String, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).frame(width: 18).foregroundStyle(ConsoleTheme.green)
+            Text(text).font(.system(size: 13, weight: .semibold))
+        }
+    }
+
+    private var mappingsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                heading("keyboard", L10n.text("自定义按键", "Button mapping"))
+                Spacer()
+                Toggle(L10n.text("启用映射", "Enable"), isOn: Binding(
+                    get: { mapped }, set: { model.setRemoteMappingEnabled($0, remote: .siriRemote2) }))
+                    .toggleStyle(.switch).controlSize(.small).disabled(busy)
+            }
+            Text(L10n.text("按键冲突时，鼠标和语音优先。停止后恢复原映射。", "Mouse and voice take priority until stopped."))
+                .font(.system(size: 11)).foregroundStyle(ConsoleTheme.secondary)
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    if mapped {
+                        HStack {
+                            Text(L10n.text("原映射 · 豆包触发键", "Original Doubao shortcut"))
+                            Spacer()
+                            Picker("Doubao", selection: Binding(get: { model.inputTriggerKey }, set: model.setInputTrigger)) {
+                                ForEach(InputTriggerKey.allCases) { key in Text(key.title).tag(key) }
+                            }.labelsHidden().frame(width: 142).disabled(model.recording)
+                        }
+                        .font(.system(size: 11.5)).padding(.horizontal, 8)
+                        .help(L10n.text("仅用于原按键映射，不改变侧键语音模式", "Only affects original key mappings"))
+                    }
+                    ForEach(RemoteProfiles.buttons(for: .siriRemote2)) { button in
+                        MappingRow(remote: .siriRemote2, button: button, enabled: mapped)
+                    }
+                }
+            }.disabled(busy)
+            HStack {
+                Text(mappingFooter).font(.system(size: 10.5)).foregroundStyle(ConsoleTheme.secondary)
+                Spacer()
+                Button(L10n.text("恢复默认", "Reset")) { mappings.reset(.siriRemote2) }
+                    .buttonStyle(.plain).foregroundStyle(ConsoleTheme.green)
+                    .font(.system(size: 11.5, weight: .semibold)).disabled(busy)
+            }
+        }
+    }
+
+    private var mappingFooter: String {
+        mapped ? L10n.text("原 Siri 映射使用 Mac 麦克风", "Original Siri mapping uses the Mac mic")
+               : L10n.text("映射已关闭，仍可使用鼠标和语音", "Mouse and voice work without mapping")
+    }
+}
+#endif
 
 private struct DeviceSelectionRow: View {
     let title: String
     let signature: String
     let connected: Bool
     let selected: Bool
+    var status: String? = nil
     let action: () -> Void
+
+    private var statusLabel: String {
+        status ?? (connected ? L10n.text("按键已连接", "HID connected") : L10n.text("按键未连接", "HID offline"))
+    }
 
     var body: some View {
         Button(action: action) {
@@ -1052,9 +1460,7 @@ private struct DeviceSelectionRow: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(ConsoleTheme.tertiary)
                     Spacer()
-                    Text(connected
-                        ? L10n.text("已连接", "Connected")
-                        : L10n.text("未连接", "Offline"))
+                    Text(statusLabel)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(connected ? ConsoleTheme.green : ConsoleTheme.tertiary)
                 }
@@ -1068,7 +1474,7 @@ private struct DeviceSelectionRow: View {
             .clipShape(RoundedRectangle(cornerRadius: 11))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title), \(connected ? "connected" : "offline")")
+        .accessibilityLabel("\(title), \(statusLabel)")
     }
 }
 
@@ -1304,12 +1710,67 @@ private final class KeyboardCaptureNSView: NSView {
     }
 }
 
+private struct SiriRemoteDiagram: View {
+    private let charcoal = Color(white: 0.13)
+
+    var body: some View {
+        ZStack {
+            Capsule().fill(ConsoleTheme.green)
+                .frame(width: 6, height: 29)
+                .offset(x: 33, y: -21)
+            RoundedRectangle(cornerRadius: 10)
+                .fill(LinearGradient(
+                    colors: [Color(white: 0.65), Color(white: 0.93), Color(white: 0.74)],
+                    startPoint: .leading, endPoint: .trailing
+                ))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.7)))
+            key("power", size: 15).offset(x: 19, y: -111)
+            ZStack {
+                Circle().fill(charcoal)
+                Circle().fill(Color(white: 0.20)).frame(width: 34, height: 34)
+                ForEach(0..<4, id: \.self) { index in
+                    Circle().fill(Color(white: 0.7)).frame(width: 3, height: 3)
+                        .offset(y: -23).rotationEffect(.degrees(Double(index) * 90))
+                }
+            }
+            .frame(width: 58, height: 58)
+            .offset(y: -69)
+            key("chevron.left").overlay(Circle().stroke(.white, lineWidth: 2))
+                .offset(x: -15, y: -23)
+            key("tv").offset(x: 15, y: -23)
+            key("playpause.fill").offset(x: -15, y: 7)
+            key("speaker.slash.fill").offset(x: -15, y: 37)
+            VStack(spacing: 20) {
+                Image(systemName: "plus")
+                Image(systemName: "minus")
+            }
+            .frame(width: 24, height: 54)
+            .background(charcoal, in: Capsule())
+            .offset(x: 15, y: 22)
+            Capsule().fill(Color(white: 0.45)).frame(width: 14, height: 2).offset(y: 126)
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(width: 67, height: 256)
+        .shadow(color: .black.opacity(0.35), radius: 4, y: 3)
+    }
+
+    private func key(_ symbol: String, size: CGFloat = 24) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.45, weight: .semibold))
+            .frame(width: size, height: size)
+            .background(charcoal, in: Circle())
+    }
+}
+
 private struct RemoteProductImage: View {
     let kind: SupportedRemoteID
 
     var body: some View {
         Group {
-            if let image = RemoteImageAsset.image(for: kind) {
+            if kind == .siriRemote2 {
+                SiriRemoteDiagram()
+            } else if let image = RemoteImageAsset.image(for: kind) {
                 if kind == .chromecast {
                     Image(nsImage: image)
                         .resizable()
@@ -1340,6 +1801,125 @@ private struct RemoteProductImage: View {
     }
 }
 
+#if VR_DEV_VOICE
+private struct SiriMixerChannels: View {
+    @ObservedObject var model: ConsoleViewModel
+    @ObservedObject var voice: SiriRemoteVoice
+
+    private var sourceSummary: String {
+        switch (voice.includeMac, voice.includeRemote) {
+        case (true, true): return L10n.text("Mac + 遥控器", "Mac + Remote")
+        case (true, false): return L10n.text("仅 Mac", "Mac only")
+        case (false, true): return L10n.text("仅遥控器", "Remote only")
+        case (false, false): return L10n.text("收音已关闭", "Mics off")
+        }
+    }
+
+    private var hint: String {
+        if voice.running || !voice.status.isEmpty { return voice.status }
+        if !voice.hasInput { return L10n.text("请打开至少一个麦克风", "Enable a microphone") }
+        if !model.driverAvailable { return L10n.text("等待 vRemoteDr 2ch", "Waiting for vRemoteDr 2ch") }
+        if voice.useSkydive {
+            return voice.includeMac
+                ? L10n.text("确认后持续送出 Mac 声音，按 Esc 停止", "Mac stays live until mute or Esc")
+                : L10n.text("确认后按住 Siri 说话，松手结束", "Confirm, then hold Siri to speak")
+        }
+        return L10n.text("按住 Siri 开始听写，松手结束", "Hold Siri to dictate, release to end")
+    }
+
+    private var remoteNote: String {
+        if !voice.remoteSending, let peak = voice.remotePeakDB {
+            return L10n.text("上次峰值", "Last peak") + String(format: "  %.0f dB", peak)
+        }
+        return L10n.text("按住 Siri 加入，松开退出", "Hold Siri to add voice")
+    }
+
+    private func input(_ mac: Bool) -> some View {
+        let enabled = mac ? voice.includeMac : voice.includeRemote
+        let sending = mac ? voice.macSending : voice.remoteSending
+        let subtitle = mac ? (voice.useSkydive ? L10n.text("确认后持续送音", "Live after confirmation")
+                                                : L10n.text("按住 Siri 时送音", "While holding Siri"))
+                           : "Siri Remote · A2540"
+        return InputChannelView(
+            title: mac ? L10n.text("MacBook 麦克风", "MacBook Mic") : L10n.text("遥控器麦克风", "Remote Mic"),
+            subtitle: subtitle,
+            db: mac ? voice.levels.mac : voice.levels.remote,
+            enabled: enabled,
+            live: sending,
+            note: mac ? L10n.text("电脑内置", "Built in") : remoteNote,
+            lockSwitch: voice.running,
+            onToggle: { choice in
+                guard !voice.running else { return }
+                voice.clearNotice()
+                if mac { voice.includeMac = choice } else { voice.includeRemote = choice }
+            }
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            input(true).frame(width: 225)
+            Divider().overlay(ConsoleTheme.lineSoft)
+            input(false).frame(width: 224)
+            Divider().overlay(ConsoleTheme.lineSoft)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(L10n.text("混合输出", "Mixed Output"))
+                        .font(.system(size: 20, weight: .semibold))
+                    Spacer()
+                    Text("vRemoteDr 2ch").font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ConsoleTheme.secondary)
+                }
+                Text(sourceSummary)
+                    .font(.system(size: 13)).foregroundStyle(ConsoleTheme.secondary).padding(.top, 4)
+                HStack(spacing: 6) {
+                    Circle().fill(voice.sending ? ConsoleTheme.green : ConsoleTheme.amber)
+                        .frame(width: 10, height: 10)
+                    Text(voice.sending ? L10n.text("正在送音", "Sending") :
+                         (voice.running ? L10n.text("等待送音", "Standby") : L10n.text("未启动", "Stopped")))
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text(voice.levels.output > -100 ? String(format: "%.0f dB", voice.levels.output) : "−∞")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                }
+                .foregroundStyle(voice.sending ? ConsoleTheme.green : ConsoleTheme.amber)
+                .padding(.top, 15)
+                MeterView(db: voice.levels.output, color: ConsoleTheme.amber, count: 14).padding(.top, 15)
+                HStack {
+                    Text(L10n.text("发送到", "Send to")).font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Picker(L10n.text("语音目标", "Destination"), selection: $voice.useSkydive) {
+                        Text(L10n.text("豆包听写", "Doubao")).tag(false)
+                        Text("Skydive").tag(true)
+                    }.labelsHidden().frame(width: 147).disabled(voice.running)
+                        .onChange(of: voice.useSkydive) { _ in voice.clearNotice() }
+                }.padding(.top, 18)
+                Button {
+                    if voice.running { voice.stop() }
+                    else { voice.includeVoice = true; voice.prepare() }
+                } label: {
+                    Label(voice.running ? L10n.text("停止语音", "Stop voice") : L10n.text("启动语音", "Start voice"),
+                          systemImage: voice.running ? "stop.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity).frame(height: 32)
+                        .foregroundStyle(ConsoleTheme.black)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(voice.running ? ConsoleTheme.red : ConsoleTheme.green))
+                }
+                .buttonStyle(.plain).padding(.top, 12)
+                .disabled(!voice.running && (!voice.hasInput || !model.driverAvailable))
+                Text(hint)
+                    .font(.system(size: 11)).foregroundStyle(ConsoleTheme.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.top, 9)
+            }
+            .padding(.horizontal, 23).padding(.top, 23)
+            .frame(width: 284).frame(maxHeight: .infinity, alignment: .topLeading)
+            .background(ConsoleTheme.amberDeep)
+            .overlay(alignment: .top) { Rectangle().fill(ConsoleTheme.amber).frame(height: 3) }
+        }
+    }
+}
+#endif
+
 private struct InputChannelView: View {
     let title: String
     let subtitle: String
@@ -1348,6 +1928,9 @@ private struct InputChannelView: View {
     var purchaseLink = false
     var showTestHint = false
     var onPurchase: (() -> Void)?
+    var live: Bool? = nil
+    var note: String? = nil
+    var lockSwitch = false
     let onToggle: (Bool) -> Void
 
     var body: some View {
@@ -1362,10 +1945,10 @@ private struct InputChannelView: View {
                 .padding(.top, 4)
             HStack(spacing: 6) {
                 Circle()
-                    .fill(enabled ? ConsoleTheme.green : ConsoleTheme.tertiary)
+                    .fill((live ?? enabled) ? ConsoleTheme.green : ConsoleTheme.tertiary)
                     .frame(width: 10, height: 10)
                 Text(enabled
-                    ? L10n.text("有声音", "Active")
+                    ? (live.map { $0 ? L10n.text("正在送音", "Sending") : L10n.text("待命", "Standby") } ?? L10n.text("有声音", "Active"))
                     : L10n.text("不参与混合", "Muted"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(enabled ? ConsoleTheme.secondary : ConsoleTheme.tertiary)
@@ -1417,6 +2000,8 @@ private struct InputChannelView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
+                .disabled(lockSwitch)
+                .help(lockSwitch ? L10n.text("请先停止语音再切换声源", "Stop voice to change sources") : title)
                 Text(enabled
                     ? L10n.text("打开", "On")
                     : L10n.text("关闭", "Off"))
@@ -1427,7 +2012,7 @@ private struct InputChannelView: View {
             .padding(.top, 31)
             HStack(spacing: 4) {
                 Text(enabled
-                    ? L10n.text("参与混合", "In mix")
+                    ? (note ?? L10n.text("参与混合", "In mix"))
                     : L10n.text("不参与混合", "Not in mix"))
                 Spacer()
                 if purchaseLink {
@@ -1471,19 +2056,19 @@ private struct OutputChannelView: View {
                     .frame(width: 10, height: 10)
                 Text(outputError
                     ? L10n.text("未输出", "No output")
-                    : model.remoteStreaming
+                    : model.recording
                         ? L10n.text("正在输出", "Sending")
                         : L10n.text("等待录音", "Waiting"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(outputError ? ConsoleTheme.red : ConsoleTheme.amber)
                 Spacer()
-                Text(outputError ? "−∞" : "−9 dB")
+                Text(outputLevel)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(ConsoleTheme.secondary)
             }
             .padding(.top, 15)
             MeterView(
-                db: outputError ? -120 : max(model.macLevelDB, model.remoteLevelDB),
+                db: outputDB,
                 color: ConsoleTheme.amber,
                 count: 14
             )
@@ -1499,7 +2084,7 @@ private struct OutputChannelView: View {
             .padding(.top, 6)
             HStack(spacing: 8) {
                 Circle().fill(ConsoleTheme.amber).frame(width: 10, height: 10)
-                Text(L10n.text("两路已合并", "Inputs mixed"))
+                Text(mixLabel)
                     .font(.system(
                         size: AppLanguage.selected.usesEnglish ? 11 : 14,
                         weight: .semibold
@@ -1520,7 +2105,9 @@ private struct OutputChannelView: View {
             .padding(.top, 25)
             Text(outputError
                 ? L10n.text("等待音频链路恢复", "Waiting for audio route")
-                : L10n.text("豆包正在接收", "Doubao is receiving"))
+                : model.doubaoIsRecording
+                    ? L10n.text("豆包正在接收", "Doubao is receiving")
+                    : L10n.text("等待豆包录音", "Waiting for Doubao"))
                 .font(.system(size: 11))
                 .foregroundStyle(outputError ? ConsoleTheme.red : ConsoleTheme.secondary)
                 .padding(.top, 15)
@@ -1536,6 +2123,25 @@ private struct OutputChannelView: View {
 
     private var outputError: Bool {
         !model.driverAvailable || (model.doubaoIsRecording && !model.doubaoUsesVRemote)
+    }
+
+    private var mixLabel: String {
+        switch (model.macInputEnabled, model.remoteInputEnabled && !model.macOnly) {
+        case (true, true): L10n.text("两路已合并", "Inputs mixed")
+        case (true, false): L10n.text("仅 Mac 收音", "Mac mic only")
+        case (false, true): L10n.text("仅遥控器收音", "Remote only")
+        case (false, false): L10n.text("收音已关闭", "Mics off")
+        }
+    }
+
+    private var outputDB: Double {
+        guard !outputError, model.recording else { return -120 }
+        return max(model.macInputEnabled ? model.macLevelDB : -120,
+                   model.remoteInputEnabled && !model.macOnly ? model.remoteLevelDB : -120)
+    }
+
+    private var outputLevel: String {
+        outputDB > -100 ? String(format: "%.0f dB", outputDB) : "−∞"
     }
 }
 
