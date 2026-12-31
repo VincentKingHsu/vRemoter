@@ -12,6 +12,8 @@ Its ATVV protocol and IMA/DVI ADPCM implementation were informed by:
 
 `vRemoteDriver.driver` is a modified build of
 [ExistentialAudio/BlackHole](https://github.com/ExistentialAudio/BlackHole)
-0.4.1 and remains licensed under GNU GPL v3. The proof-of-concept build script
-documents every binary-level modification. BlackHole's original license is
+and remains licensed under GNU GPL v3. Earlier builds used 0.4.1. The local
+[driver builder](Driver/README.md) has been tested with 0.7.1 and preserves
+the upstream bundle version. [The patch script](Driver/prepare-driver.py)
+documents the binary-level modifications. BlackHole's original license is
 preserved inside the generated driver bundle.

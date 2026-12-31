@@ -1,51 +1,49 @@
-#!/bin/zsh
+#!/bin/zsh -f
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 SOURCE_DRIVER="/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver"
 SCRIPT_DIR="${0:A:h}"
 BUILD_DIR="$SCRIPT_DIR/build"
-OUTPUT_DRIVER="$BUILD_DIR/vRemoteDriver.driver"
-EXECUTABLE="$OUTPUT_DRIVER/Contents/MacOS/BlackHole"
-PLIST="$OUTPUT_DRIVER/Contents/Info.plist"
+NAME=vRemoteDriver.driver
+OUTPUT_DRIVER="$BUILD_DIR/$NAME"
 
-if [[ ! -d "$SOURCE_DRIVER" ]]; then
-  print -u2 "Missing source driver: $SOURCE_DRIVER"
-  exit 1
+[[ -d "$SOURCE_DRIVER" ]] || { print -u2 "Missing source driver: $SOURCE_DRIVER"; exit 1; }
+mkdir -p "$BUILD_DIR"
+stage=$(mktemp -d "$BUILD_DIR/.stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+driver="$stage/$NAME"
+ditto "$SOURCE_DRIVER" "$driver"
+codesign --verify --strict --all-architectures --verbose=2 "$driver"
+python3 -I "$SCRIPT_DIR/prepare-driver.py" "$driver"
+plutil -lint "$driver/Contents/Info.plist"
+codesign --force --sign - --timestamp=none "$driver"
+codesign --verify --strict --all-architectures --verbose=2 "$driver"
+archs=$(lipo -archs "$driver/Contents/MacOS/BlackHole")
+[[ "$archs" == "x86_64 arm64" || "$archs" == "arm64 x86_64" ]] ||
+  { print -u2 "Unexpected architectures: $archs"; exit 1; }
+
+# A private test host exercises the staged plug-in without registering it in HAL.
+clang -Wall -Werror "$SCRIPT_DIR/verify-driver.c" -framework CoreAudio \
+  -framework CoreFoundation -o "$stage/verify-driver"
+"$stage/verify-driver" "$driver"
+(
+  cd "$stage"
+  shasum -a 256 "$NAME/Contents/Info.plist" "$NAME/Contents/MacOS/BlackHole" > verified.sha256
+)
+
+# Retain earlier builds, including partial output from the old in-place builder.
+# Only verified builds get a matching receipt for install-driver.sh.
+if [[ -e "$OUTPUT_DRIVER" || -L "$OUTPUT_DRIVER" ]]; then
+  previous=$(mktemp -d "$BUILD_DIR/previous.XXXXXX")
+  mv "$OUTPUT_DRIVER" "$previous/bundle"
+  if [[ -f "$BUILD_DIR/verified.sha256" ]]; then
+    mv "$BUILD_DIR/verified.sha256" "$previous/"
+  fi
+  print "Previous output set aside at $previous/bundle"
 fi
 
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
-ditto "$SOURCE_DRIVER" "$OUTPUT_DRIVER"
-rm -rf "$OUTPUT_DRIVER/Contents/_CodeSignature"
-
-# Keep every binary replacement exactly the same byte length. This lets the
-# proof of concept reuse the installed universal BlackHole binary without Xcode.
-perl -0777 -pi -e '
-  my $x86TransportSeen = 0;
-  my $armTransportSeen = 0;
-  s/audio\.existential\.BlackHole2ch/audio.local.vRemoteDriver2chXX/g;
-  s/BlackHole%ich_UID/vRemoteDr%ich_UID/g;
-  s/BlackHole%ich_2_UID/vRemoteDr%ich_2_UID/g;
-  s/BlackHole%ich_ModelUID/vRemoteDr%ich_ModelUID/g;
-  s/BlackHole Box/vRemoteDr Box/g;
-  s/BlackHole %ich/vRemoteDr %ich/g;
-  s/triv/(++$x86TransportSeen == 2) ? " bsu" : "triv"/ge;
-  s/(\x88\x4e\x8e\x52\x28\xcd\xae\x72)/
-    (++$armTransportSeen == 2)
-      ? "\x08\x44\x8c\x52\x68\xae\xae\x72"
-      : $1
-  /gex;
-' "$EXECUTABLE"
-
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier audio.local.vRemoteDriver2chXX" "$PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleName vRemote Driver" "$PLIST"
-/usr/libexec/PlistBuddy -c "Delete :CFPlugInFactories:9CAC157F-784A-4552-A1DE-0B9840FC974C" "$PLIST"
-/usr/libexec/PlistBuddy -c "Add :CFPlugInFactories:B7C4C615-9E72-4C83-A329-71C4E50E4A91 string BlackHole_Create" "$PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFPlugInTypes:443ABAB8-E7B3-491A-B985-BEB9187030DB:0 B7C4C615-9E72-4C83-A329-71C4E50E4A91" "$PLIST"
-
-codesign --force --deep --sign - --timestamp=none "$OUTPUT_DRIVER"
-
-print "Built: $OUTPUT_DRIVER"
-print "Bundle ID: $(defaults read "$PLIST" CFBundleIdentifier)"
-print "Architectures: $(lipo -archs "$EXECUTABLE")"
-codesign --verify --deep --strict --verbose=2 "$OUTPUT_DRIVER"
+mv "$driver" "$OUTPUT_DRIVER"
+mv "$stage/verified.sha256" "$BUILD_DIR/verified.sha256"
+print "Verified: $OUTPUT_DRIVER"
